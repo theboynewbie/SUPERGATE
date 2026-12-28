@@ -239,6 +239,56 @@ with patch.object(httpx.AsyncClient,'send',helium_mock):
     assert attempts==['connect','headers','body','partial','truncated','success','limit']
 print('Helium native and timeout phases OK')
 
+# Quick import must never try an ambiguous key against multiple services.
+account='a'*32
+cases={
+    'AI Horde':'0000000000',
+    'BazaarLink':'sk-bl-local-test',
+    'Cloudflare AI':'cfut_local-test',
+    'CoArena':'COARENA_API_KEY=local-test-coarena',
+    'Kado':'kado_live_local-test',
+    'Kilo':'kilo_pat_local-test',
+    'TokenRouter':'TOKENROUTER_API_KEY=local-test-router',
+}
+assert app.detect('sk-or-v1-mock')=='OpenRouter' and app.detect('AIza-mock')=='Gemini'
+assert app.detect(account+':demo')=='Cloudflare AI'
+assert app.detect('kilo_bot_sample')=='Kilo' and app.detect('kado_eu_example')=='Kado'
+assert app.pk.classify('AI Horde','opaque-example')==('AI Horde','opaque-example')
+assert not app.pk.eligible('Kilo',{'pricing':{'prompt':'-1','completion':'0'}})
+assert not app.pk.eligible('TokenRouter',{})
+async def upstream(self,request,**kw):
+    assert request.url.host==httpx.URL(app.hosts[provider]).host
+    assert request.headers['Authorization']=='Bearer '+raw.split('=')[-1]
+    if provider=='AI Horde':
+        assert 'Supergate' in request.headers['Client-Agent']
+    if provider=='Cloudflare AI':
+        if request.url.path.endswith('/accounts'):
+            return httpx.Response(200,json={'result':[{'id':account}]})
+        assert '/accounts/'+account+'/ai/' in request.url.path
+        if request.method=='GET':
+            assert request.url.path.endswith('/ai/models/search')
+            return httpx.Response(200,json={'result':[dict(name=model_id,task={'name':'Text Generation'})]})
+        assert request.url.path.endswith('/ai/v1/chat/completions')
+    if request.method=='GET':
+        assert request.url.path.endswith('/models')
+        return httpx.Response(200,json={'data':[dict(id='expensive-free',pricing=dict(prompt='1',completion='0')),
+                                                dict(id=model_id,pricing=dict(prompt='0',completion='0'))]})
+    assert request.url.path.endswith('/chat/completions')
+    assert app.json.loads(request.content)['model']==model_id
+    return httpx.Response(200,json={'choices':[{'message':{'content':'OK'}}]})
+with patch.object(httpx.AsyncClient,'send',upstream):
+    for wrong in ['opaque-test-key','COARENA_API_KEY=sk-bl-local-test']:
+        assert c.post('/admin/quick',json=dict(secret=wrong,confirmed=True)).status_code==400
+    for provider,raw in cases.items():
+        model_id='test-'+provider.replace(' ','-')
+        result=c.post('/admin/quick',json=dict(secret=raw,confirmed=True))
+        assert result.is_success and result.json()['provider']==provider,result.text
+        assert result.json()['model']==model_id and not result.json()['coding']
+        assert ask(model_id).is_success
+        c.headers.pop('Authorization',None)
+        assert raw.split('=')[-1] not in c.get('/admin').text
+print('Quick import and routing for seven new providers OK')
+
 app.sessions.clear()
 assert c.get('/admin').status_code==401
 for i in range(10):

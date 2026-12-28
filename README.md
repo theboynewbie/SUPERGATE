@@ -1,18 +1,39 @@
-# Supergate 3.3.2
+# Supergate 3.4.0
 
 Gateway AI self-hosted untuk OpenCode dengan dashboard Bahasa Indonesia, kuota gabungan, failover dan streaming.
+
+## Impor kunci beberapa provider
+
+Buka **Provider → Tambah cepat**, lalu tempel satu kunci per baris. Pratinjau di browser hanya menampilkan nomor baris dan provider. Pilihan manual berlaku untuk seluruh batch. Gunakan **Deteksi otomatis** untuk batch campuran. Jika awalan tidak unik, pilih provider atau gunakan format `NAMA_VARIABEL=nilai` berikut. Tempel hanya baris kunci provider yang dimaksud.
+
+| Provider | Format otomatis atau label |
+| --- | --- |
+| AI Horde | `0000000000` untuk anonim, `AI_HORDE_API_KEY` untuk kunci pribadi |
+| BazaarLink | `sk-bl-` atau `BAZAARLINK_API_KEY` |
+| Cloudflare AI | `AccountID:token`, `cfut_`, `cfat_` atau `CLOUDFLARE_API_TOKEN` |
+| CoArena | `COARENA_API_KEY` |
+| Google AI (Gemini) | `AIza`, `AQ.`, `GOOGLE_API_KEY` atau `GEMINI_API_KEY` |
+| Kado | `kado_live_`, `kado_eu_` atau `KADO_API_KEY` |
+| Kilo | `kilo_pat_`, `kilo_bot_` atau `KILO_API_KEY` |
+| OpenRouter | `sk-or-` atau `OPENROUTER_API_KEY` |
+| TokenRouter | `TOKENROUTER_API_KEY` |
+| Groq | `gsk_` atau `GROQ_API_KEY` |
+
+Untuk Cloudflare Workers AI, sertakan Account ID 32 karakter heksadesimal jika token tidak bisa membaca daftar akun atau ada lebih dari satu akun. Gunakan token dengan izin Workers AI yang sesuai. Kilo menggunakan token langsung tanpa login OAuth dan tanpa refresh otomatis.
+
+Impor cepat tujuh provider tambahan menguji chat teks saja. Buka **Pilih model** dan tes dengan tool untuk mengaktifkan coding. Supergate melewati model yang mencantumkan tarif teks atau permintaan berbayar. BazaarLink, Kilo dan TokenRouter perlu mencantumkan harga input dan output nol di katalog untuk pemilihan otomatis. Jika tidak ada kandidat, periksa paket dan tarif sebelum menambahkan model manual. Tes dapat memakai kuota atau dikenai biaya. Batas lokal di Supergate terpisah dari saldo provider.
 
 ## Tes model melalui reverse proxy
 
 Sejak versi 3.3.1, Supergate menggunakan POST /admin/model-tests untuk memulai tes dan GET /admin/model-tests/{id} untuk memeriksa hasil tanpa mengulang chat. Proses tes tetap berjalan jika dialog ditutup. Gunakan satu worker dan satu replika karena sesi dan hasil tes berada di memori. Hasil tersedia lima menit setelah tes selesai. Jangan cache /admin atau /admin/* di proxy. Pertahankan cookie dan header X-Supergate-Portal.
 
-Jika dashboard melaporkan HTML, periksa path, status HTTP, waktu dan Ray ID (jika ada) di log proxy dan Portainer. Periksa model aktif sebelum mencoba ulang. Jangan bagikan cookie, HAR, API key atau token. Untuk upgrade dari 3.3 atau 3.3.1 melalui Git, pertahankan variabel dan volume, lalu pilih **Pull and redeploy** di Portainer. Muat ulang halaman tanpa cache.
+Jika dashboard melaporkan HTML, periksa path, status HTTP, waktu dan Ray ID (jika ada) di log proxy dan Portainer. Periksa model aktif sebelum mencoba ulang. Jangan bagikan cookie, HAR, API key atau token. Untuk upgrade dari 3.3.x melalui Git, pertahankan variabel dan volume, lalu pilih **Pull and redeploy** di Portainer. Muat ulang halaman tanpa cache.
 
 ## Tes chat Gemini Helium
 
 Di **Provider → Pilih model**, pilih `gemini-helium`, centang **Chat saja**, periksa tarif akun dan klik **Tes & gunakan**. Pilihan akan menampilkan **Gemini native**. Tes ini mengirim satu permintaan generasi. Memeriksa status tes tidak mengirim ulang pesan. Bila tes berhasil, pilih ID model yang sama di **Playground** untuk mencoba rute tersebut. Tes chat saja menonaktifkan rute itu untuk alias `coding`. Untuk menguji tool, ulangi tes tanpa centang **Chat saja**.
 
-Supergate 3.3.2 memakai API Google `streamGenerateContent` untuk tes chat saja dan permintaan teks sederhana non-streaming ke `gemini-helium` dan `gemini-4-helium`. Supergate menggabungkan potongan jawaban menjadi satu respons Chat Completions. Untuk `gemini-helium`, jalur ini memakai tingkat penalaran `minimal` agar respons lebih cepat. Permintaan streaming dari klien, tool, pesan sistem, multimodal dan opsi tambahan tetap memakai endpoint kompatibel OpenAI. Keberhasilan tes teks hanya memastikan akses ke jalur teks tersebut.
+Supergate 3.4.0 memakai API Google `streamGenerateContent` untuk tes chat saja dan permintaan teks sederhana non-streaming ke `gemini-helium` dan `gemini-4-helium`. Supergate menggabungkan potongan jawaban menjadi satu respons Chat Completions. Untuk `gemini-helium`, jalur ini memakai tingkat penalaran `minimal` agar respons lebih cepat. Permintaan streaming dari klien, tool, pesan sistem, multimodal dan opsi tambahan tetap memakai endpoint kompatibel OpenAI. Keberhasilan tes teks hanya memastikan akses ke jalur teks tersebut.
 
 Saat tes berjalan, perhatikan tahap dan durasi di dialog. Katalog memiliki batas waktu 12 detik per operasi jaringan. Untuk tes chat, batas koneksi 10 detik dan batas tunggu data 90 detik per pembacaan. Jika koneksi gagal, periksa DNS dan akses HTTPS keluar dari container ke `generativelanguage.googleapis.com`. Jika belum ada header respons atau aliran jawaban terhenti, catat pesan dan waktunya. Timeout saja tidak membuktikan kuota habis. Tes yang gagal tidak mengganti model. Permintaan yang sudah terkirim tetap bisa memakai kuota.
 
@@ -38,9 +59,9 @@ Jika HTTP 429 diterima sebelum streaming, permintaan yang sama langsung mencoba 
 
 Batas harian dan RPM lokal di Kuota pool tetap berlaku untuk seluruh Gemini. Mencapai batas lokal provider menghentikan semua rute Gemini meskipun ada proyek berbeda. Biaya kuota aplikasi dihitung sekali per permintaan klien.
 
-## Tambah cepat
+## Tambah cepat Gemini, Groq dan OpenRouter
 
-Untuk upgrade dari v2.1, v3.0, v3.1 atau v3.2, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.3.2 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
+Untuk upgrade dari v2.1, v3.0, v3.1 atau v3.2, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.4.0 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
 
 1. Gunakan proyek Gemini Developer API yang sudah dipastikan berada di Free Tier melalui [AI Studio](https://aistudio.google.com/api-keys). Jangan kirim key ke chat atau masukkan ke Git.
 2. Buka Provider → Tambah cepat. Tempel satu atau beberapa API key, satu per baris. Alternatif untuk Gemini lama, pilih Atur otomatis pada kartu kuncinya. Periksa paket gratis dan konfirmasikan, lalu klik Tes & simpan.
@@ -74,15 +95,15 @@ Jalankan di server Docker yang dikelola Portainer.
 ```bash
 git clone https://github.com/theboynewbie/SUPERGATE.git
 cd SUPERGATE
-docker build -t supergate:3.3.2 .
+docker build -t supergate:3.4.0 .
 ```
 
 Lanjutkan ke langkah 3 dengan file portainer.yml dari repo ini. Langkah 1 dan 2 adalah alternatif jika kamu memakai paket ZIP terpisah.
 
 ## Portainer Docker Standalone
 
-1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.3.2. Unggah supergate-v332-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v332-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.12-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
-2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.3.2 .
+1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.4.0. Unggah supergate-v340-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v340-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.12-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
+2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.4.0 .
 3. Di environment yang sama pilih Stacks → Add stack → Upload. Nama supergate. Unggah portainer.yml. Matikan opsi menarik image terbaru jika ada.
 4. Isi ADMIN_USERNAME, ADMIN_PASSWORD dan MASTER_KEY seperti pada bagian Portal admin.
 5. Klik Deploy the stack. Tunggu status healthy. Dari laptop jalankan ssh -N -L 4010:127.0.0.1:4010 user@IP_SERVER dan biarkan aktif. Buka http://127.0.0.1:4010 dan masuk dengan username serta password. Untuk akses jaringan privat, BIND_IP dapat diisi IP VPN server. Pakai HTTPS untuk akses di luar tunnel. Hindari akses publik langsung. Untuk reverse proxy pada host, teruskan ke 127.0.0.1:4010 dan matikan buffering SSE.
@@ -117,7 +138,7 @@ volumes:
 Isi variabel DB_FILE dengan nama file .db lama di volume tersebut, tanpa /data/. Jangan jalankan kedua stack bersamaan. Kunci aplikasi lama tetap bisa digunakan dengan database yang sama. Kunci baru berawalan sg_. Jika aplikasi membaca header provider, gunakan X-Supergate-Provider.
 
 ## Upgrade dari Supergate 1.0 atau 2.0
-Build image supergate:3.3.2. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.3.2 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
+Build image supergate:3.4.0. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.4.0 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
 
 ## Memakai pool di OpenCode
 1. Di Provider tambahkan rute. Di Kuota pool → Atur pilih status tarif sesuai akun, isi batas percobaan harian dan RPM. Centang coding hanya untuk model yang sudah diuji dengan tool calling. Rute manual awalnya di luar pool.

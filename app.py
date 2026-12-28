@@ -1,6 +1,7 @@
 import os, sqlite3, secrets, hashlib, base64, time, json
 from pathlib import Path
 from contextlib import nullcontext
+import provider_keys as pk
 from gemini_text import supports_native, native_text
 import httpx
 from fastapi import FastAPI, Request, HTTPException, Depends
@@ -29,6 +30,7 @@ sql("""CREATE TABLE IF NOT EXISTS events(
 hosts = dict(OpenAI='https://api.openai.com/v1', Groq='https://api.groq.com/openai/v1',
              OpenRouter='https://openrouter.ai/api/v1', Gemini='https://generativelanguage.googleapis.com/v1beta/openai',
              DeepSeek='https://api.deepseek.com/v1')
+hosts.update(pk.EXTRA)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 def rows(query):
@@ -83,7 +85,10 @@ async def discover(body, client=None):
     started=time.monotonic()
     try:
         async with (nullcontext(client) if client else httpx.AsyncClient(timeout=12,trust_env=False)) as http:
-            headers={'Authorization':'Bearer '+k}
+            p,k=pk.classify(p,k)
+            if p==pk.CLOUD:
+                k=await pk.with_account(http,hosts[p],k)
+            base,headers=pk.connection(p,hosts[p],k)
             if p=='OpenRouter':
                 check=await http.get(hosts[p]+'/key',headers=headers,timeout=12)
                 if check.status_code!=200:
@@ -94,6 +99,9 @@ async def discover(body, client=None):
             native=p=='Gemini' and hosts[p].endswith('/openai')
             url=hosts[p].removesuffix('/openai')+'/models' if native else hosts[p]+'/models'
             params={'pageSize':1000} if native else {}
+            if p==pk.CLOUD:
+                url=base.removesuffix('/v1')+'/models/search'
+                params={'per_page':100,'page':1}
             catalog={}
             seen=set()
             for _ in range(50):
@@ -108,22 +116,27 @@ async def discover(body, client=None):
                         observe(rid,'Model',res.status_code,res.headers)
                     raise HTTPException(502,f'Daftar model ditolak (HTTP {res.status_code})')
                 obj=res.json()
-                for item in obj.get('data',obj.get('models',[])):
-                    value=item.get('id') or item.get('name')
+                for item in obj.get('data',obj.get('models',obj.get('result',[]))):
+                    value=item.get('name') if p==pk.CLOUD else item.get('id') or item.get('name')
                     if not isinstance(value,str) or not value:
                         continue
                     name=value.removeprefix('models/') if p=='Gemini' else value
                     methods=item.get('supportedGenerationMethods')
                     output=(item.get('architecture') or {}).get('output_modalities')
                     chat=None
-                    if methods is not None:
+                    if p==pk.CLOUD:
+                        chat=(item.get('task') or {}).get('name')=='Text Generation'
+                    elif methods is not None:
                         chat='generateContent' in methods
                     elif output is not None:
                         chat='text' in output
                     if item.get('active') is False or name in ('auto','coding','pool'):
                         chat=False
                     label=item.get('displayName') or item.get('name') or name
-                    catalog[name]=dict(id=name,label=str(label).removeprefix('models/'),chat=chat)
+                    catalog[name]=dict(id=name,label=str(label).removeprefix('models/'),chat=chat,eligible=pk.eligible(p,item))
+                if p==pk.CLOUD and params['page']<obj.get('result_info',{}).get('total_pages',1):
+                    params['page']+=1
+                    continue
                 cursor=obj.get('nextPageToken') or obj.get('next_page_token')
                 if not cursor:
                     break
@@ -189,11 +202,7 @@ def assign_project(rid,project):
     for i in ids:
         sql('INSERT OR REPLACE INTO gemini_routes VALUES(?,?)',(i,project))
 
-def detect(k):
-    for prefix,p in [('AIza','Gemini'),('AQ.','Gemini'),('gsk_','Groq'),('sk-or-','OpenRouter')]:
-        if k.startswith(prefix):
-            return p
-    return None
+detect=pk.detect
 
 def use_attempt(p):
     sql("""UPDATE budgets SET used=CASE WHEN day=date('now') THEN used+1 ELSE 1 END,
@@ -227,8 +236,10 @@ async def _quick_setup(b,http,progress):
         p,k=old['provider'],vault.decrypt(old['secret']).decode()
     else:
         k=str(b.get('secret','')).strip()
-        p=b.get('provider') or detect(k)
-    if p not in hosts or (selected is None and p not in ('Gemini','Groq','OpenRouter')) or not k.isascii() or not k.isprintable() or len(k)<12 or ' ' in k:
+        p,k=pk.classify(b.get('provider'),k)
+        if p==pk.CLOUD:
+            k=await pk.with_account(http,hosts[p],k)
+    if p not in hosts or (selected is None and p not in pk.QUICK) or not k.isascii() or not k.isprintable() or len(k)<(10 if p=='AI Horde' else 12) or ' ' in k:
         raise HTTPException(400,'Key tidak dikenali. Pilih provider atau gunakan pengaturan manual.')
     if detect(k) and detect(k)!=p:
         raise HTTPException(400,'Awalan key tidak sesuai dengan provider.')
@@ -244,6 +255,8 @@ async def _quick_setup(b,http,progress):
         item=next((x for x in result['catalog'] if x['id']==selected),None)
         if not item or item['chat'] is False:
             raise HTTPException(422,'Model tidak ada dalam katalog saat ini atau tidak mendukung chat.')
+        if tier=='free' and not item['eligible']:
+            raise HTTPException(422,'Katalog tidak mengonfirmasi tarif nol untuk model ini.')
         if p=='OpenRouter' and tier=='free' and not selected.endswith(':free') and selected!='openrouter/free':
             raise HTTPException(422,'Gunakan varian gratis OpenRouter atau pilih tarif berbayar.')
         options=[selected]
@@ -252,7 +265,7 @@ async def _quick_setup(b,http,progress):
         options=[]
         for item in sorted(result['catalog'],key=lambda x:x['chat'] is not True):
             name=item['id']
-            if item['chat'] is False or not name or len(name)>150:
+            if not item['eligible'] or item['chat'] is False or not name or len(name)>150:
                 continue
             if p=='OpenRouter' and not (name.endswith(':free') or name=='openrouter/free'):
                 continue
@@ -263,7 +276,8 @@ async def _quick_setup(b,http,progress):
         raise HTTPException(422,'Tidak ada model chat yang cocok dalam katalog. Periksa paket dan model secara manual.')
     tool={'type':'function','function':{'name':'ping','description':'Test connectivity',
           'parameters':{'type':'object','properties':{}}}}
-    chat_only=selected is not None and b.get('chat_only') is True
+    chat_only=p in pk.EXTRA if selected is None else b.get('chat_only') is True
+    base,headers=pk.connection(p,hosts[p],k)
     for m in options[:3]:
         if not available(budgets()[p]) or project_wait(p,project):
             raise HTTPException(429,'Batas lokal tercapai.')
@@ -284,8 +298,7 @@ async def _quick_setup(b,http,progress):
             if native:
                 res=await native_text(http,hosts[p],k,m,payload['messages'],probe=True,progress=progress)
             else:
-                async with http.stream('POST',hosts[p]+'/chat/completions',
-                        headers={'Authorization':'Bearer '+k},json=payload) as res:
+                async with http.stream('POST',base+'/chat/completions',headers=headers,json=payload) as res:
                     progress['phase']='Membaca jawaban '+protocol
                     await res.aread()
         except httpx.TimeoutException as exc:
@@ -551,7 +564,7 @@ async def health():
 
 @app.get('/admin')
 async def dashboard(auth=Depends(guard)):
-    return dict(checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),routes=routes_list(),budgets=budgets(),policy=policy(),
+    return dict(checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),quick=pk.QUICK,prefixes=pk.PREFIX,labels=pk.LABEL,routes=routes_list(),budgets=budgets(),policy=policy(),
         clients=rows("""SELECT id,name,active,quota,CASE WHEN day=date('now') THEN used ELSE 0 END used
                         FROM clients ORDER BY id DESC"""),
         events=rows('SELECT * FROM events ORDER BY id DESC LIMIT 25'),
@@ -658,6 +671,10 @@ async def change(kind:str, body:dict, auth=Depends(guard)):
         p,m,k = [str(body.get(x,'')).strip() for x in ('provider','model','secret')]
         if p not in hosts or not 0<len(m)<=150 or m in ('auto','pool','coding') or not k.isascii() or not k.isprintable() or not k:
             raise HTTPException(400,'Periksa provider, model dan kunci')
+        p,k=pk.classify(p,k)
+        if p==pk.CLOUD:
+            async with httpx.AsyncClient(trust_env=False) as http:
+                k=await pk.with_account(http,hosts[p],k)
         sql('INSERT INTO routes(provider,model,secret) VALUES(?,?,?)',(p,m,vault.encrypt(k.encode())))
     else:
         name,q = str(body.get('name','')).strip(),str(body.get('quota',''))
@@ -766,8 +783,9 @@ async def chat(r:Request):
             if supports_native(p,route['model'],payload):
                 res=await native_text(http,hosts[p],key,route['model'],payload['messages'])
             else:
-                req=http.build_request('POST',hosts[p]+'/chat/completions',
-                    headers={'Authorization':'Bearer '+key},
+                base,auth_headers=pk.connection(p,hosts[p],key)
+                req=http.build_request('POST',base+'/chat/completions',
+                    headers=auth_headers,
                     json={**payload,'model':route['model']})
                 res=await http.send(req,stream=True)
             status=res.status_code
