@@ -111,6 +111,8 @@ async def discover(body, client=None):
                     url=hosts[p]+'/models'
                     params={}
                     continue
+                if p=='CoArena' and res.status_code in (401,403):
+                    pk.check_coarena(res)
                 if res.status_code!=200:
                     if rid:
                         observe(rid,'Model',res.status_code,res.headers)
@@ -322,6 +324,8 @@ async def _quick_setup(b,http,progress):
             raise HTTPException(502,f'Koneksi {protocol} bermasalah ({type(exc).__name__}).')
         if rid and res.status_code!=200:
             observe(rid,'Tes',res.status_code,res.headers)
+        if p=='CoArena' and res.status_code in (200,401,403):
+            pk.check_coarena(res)
         if res.content.lstrip().startswith(b'<'):
             raise HTTPException(502,f'{p} mengembalikan HTML saat tes model (HTTP {res.status_code}). Periksa koneksi keluar server.')
         if res.status_code==429:

@@ -289,6 +289,27 @@ with patch.object(httpx.AsyncClient,'send',upstream):
         assert raw.split('=')[-1] not in c.get('/admin').text
 print('Quick import and routing for seven new providers OK')
 
+# CoArena's public model list does not prove that chat is authorized.
+coa_key='coa_local-demo-key'
+assert app.pk.classify(None,'Authorization: Bearer '+coa_key)==('CoArena',coa_key)
+assert app.pk.classify(None,'"'+coa_key+'"')==('CoArena',coa_key)
+async def coarena_denial(self,request,**kw):
+    assert request.headers['authorization']=='Bearer '+coa_key
+    assert request.url.host=='coarena.ai'
+    if request.method=='GET':
+        return httpx.Response(200,json={'data':[dict(id='example',pricing=dict(prompt='0',completion='0'))]})
+    assert request.url.path=='/api/v1/chat/completions'
+    return httpx.Response(status,json={'error':{'code':code,'message':coa_key}})
+with patch.object(httpx.AsyncClient,'send',coarena_denial):
+    before=len(app.routes_list())
+    for status,code,expected in [(401,'invalid_api_key','tidak valid'),(403,'insufficient_scope','inference:write'),
+                                 (403,'model_api_terms_required','syarat Model API'),(403,coa_key,'Akses ditolak'),
+                                 (200,'api_key_revoked','dicabut')]:
+        result=c.post('/admin/quick',json=dict(secret='Bearer '+coa_key,project='1',confirmed=True))
+        assert result.status_code==403 and expected in result.text and coa_key not in result.text,result.text
+        assert len(app.routes_list())==before
+print('CoArena error classification, token normalization and redaction OK')
+
 app.sessions.clear()
 assert c.get('/admin').status_code==401
 for i in range(10):
