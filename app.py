@@ -249,7 +249,7 @@ async def quick_setup(b):
     tool={'type':'function','function':{'name':'ping','description':'Test connectivity',
           'parameters':{'type':'object','properties':{}}}}
     chat_only=selected is not None and b.get('chat_only') is True
-    async with httpx.AsyncClient(timeout=35,trust_env=False) as http:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(65,connect=10),trust_env=False) as http:
         for m in options[:3]:
             if not available(budgets()[p]) or project_wait(p,project):
                 raise HTTPException(429,'Batas lokal tercapai.')
@@ -258,13 +258,19 @@ async def quick_setup(b):
             attempt=use_attempt(p)
             prompt='Reply OK.' if chat_only else 'Call the ping tool once. No text.'
             payload=dict(model=m,messages=[dict(role='user',content=prompt)],max_tokens=1024)
+            if p=='Gemini' and m=='gemini-helium':
+                payload['reasoning_effort']='minimal'
             if not chat_only:
                 payload.update(tools=[tool],tool_choice='auto')
             try:
                 res=await http.post(hosts[p]+'/chat/completions',
                     headers={'Authorization':'Bearer '+k},json=payload)
+            except httpx.TimeoutException:
+                raise HTTPException(504,f'Tes {p} melewati batas waktu koneksi atau respons.')
             except httpx.HTTPError:
-                raise HTTPException(502,'Koneksi gagal. Coba lagi nanti.')
+                raise HTTPException(502,f'Koneksi ke {p} gagal. Coba lagi nanti.')
+            if res.content.lstrip().startswith(b'<'):
+                raise HTTPException(502,f'{p} mengembalikan HTML saat tes model (HTTP {res.status_code}). Periksa koneksi keluar server.')
             if res.status_code==429:
                 cooldown(p,429,res.headers.get('retry-after'),project)
                 raise HTTPException(429,'Provider membatasi permintaan. Tunggu cooldown dan cek kuota proyek.')
@@ -281,6 +287,10 @@ async def quick_setup(b):
                 msg=res.json()['choices'][0]['message']
                 coding=not chat_only and any(t.get('function',{}).get('name')=='ping' for t in msg.get('tool_calls') or [])
                 if not coding and not msg.get('content'):
+                    if selected is not None:
+                        if res.json()['choices'][0].get('finish_reason')=='length':
+                            raise HTTPException(422,'Respons tes mencapai batas token sebelum jawaban selesai.')
+                        raise HTTPException(422,'Provider tidak memberi jawaban teks atau panggilan tool pada tes ini.')
                     continue
             except (ValueError,IndexError,TypeError,KeyError,AttributeError):
                 continue
@@ -508,6 +518,48 @@ async def dashboard(auth=Depends(guard)):
         daily=rows("""SELECT substr(ts,1,10) day,count(*) total,sum(status=200) success,sum(tokens) tokens
                       FROM events WHERE ts>=date('now','-6 days') GROUP BY day"""))
 
+# The portal polls a short same-origin request instead of holding a proxy connection
+# open through catalog discovery and multiple upstream inference attempts.
+model_jobs={}
+
+async def run_model_test(body):
+    try:
+        async with setup_lock:
+            return {'result':await asyncio.wait_for(quick_setup(body),timeout=240)}
+    except HTTPException as exc:
+        return {'error':exc.detail,'status':exc.status_code}
+    except InvalidToken:
+        return {'error':'Periksa MASTER_KEY untuk membuka kunci tersimpan.','status':409}
+    except asyncio.TimeoutError:
+        return {'error':'Tes model melewati 240 detik. Periksa koneksi provider.','status':504}
+    except Exception:
+        return {'error':'Kesalahan internal saat menguji model. Periksa log container.','status':500}
+
+@app.post('/admin/model-tests',status_code=202)
+async def start_model_test(r:Request,body:dict,auth=Depends(guard)):
+    owner=r.cookies[COOKIE]
+    if any(user==owner and not task.done() for user,task in model_jobs.values()):
+        raise HTTPException(409,'Tes sebelumnya masih berjalan. Tunggu hingga selesai lalu perbarui dashboard.')
+    if len(model_jobs)>=64:
+        raise HTTPException(429,'Antrean tes penuh. Tunggu beberapa menit.')
+    jid=secrets.token_hex(16)
+    task=asyncio.create_task(run_model_test(body))
+    model_jobs[jid]=(owner,task)
+    task.add_done_callback(lambda _:asyncio.get_running_loop().call_later(300,model_jobs.pop,jid,None))
+    return {'job':jid}
+
+@app.get('/admin/model-tests/{jid}')
+async def model_test_status(jid:str,r:Request,response:Response,auth=Depends(guard)):
+    entry=model_jobs.get(jid)
+    if not entry or entry[0]!=r.cookies[COOKIE]:
+        raise HTTPException(404,'Hasil tes tidak tersedia. Perbarui dashboard untuk memeriksa model aktif.')
+    response.headers['Cache-Control']='no-store'
+    task=entry[1]
+    if not task.done():
+        return {'pending':True}
+    return task.result()
+
+
 @app.post('/admin/{kind}')
 async def change(kind:str, body:dict, auth=Depends(guard)):
     if kind=='project':
@@ -713,6 +765,13 @@ async def chat(r:Request):
             data=await res.aread()
             if p=='Gemini':
                 remember(scope,data,{})
+            try:
+                if not isinstance(json.loads(data),dict):
+                    raise ValueError
+            except (ValueError,RecursionError):
+                log(502)
+                observe(route['id'],'Chat',502)
+                raise HTTPException(502,f'Respons {p} tidak berformat JSON (HTTP {status}).')
             log(200,tokens(data))
             return Response(data,media_type='application/json',headers=headers)
         except httpx.HTTPError:

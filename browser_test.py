@@ -33,12 +33,19 @@ with sync_playwright() as pw:
  pg.fill('#findModel','helium')
  pg.click('#reloadModels')
  pg.wait_for_selector('#count:text("1 dari 3")')
- assert pg.input_value('#catalog')=='test-second-chat'
+ assert pg.input_value('#catalog')=='gemini-helium'
+ pg.check('#chatOnly')
  pg.check('#confirmModel')
  pg.mouse.move(0,0)
  pg.screenshot(path='preview.png')
+ pg.route('**/admin/model-tests',lambda r:r.fulfill(status=504,content_type='text/html',body='<!DOCTYPE html>proxy'),times=1)
  pg.click('text=Tes & gunakan')
- pg.wait_for_selector('.entry:has-text("test-second-chat")')
+ pg.wait_for_selector('#modelResult:has-text("HTTP 504")')
+ assert 'HTML' in pg.inner_text('#modelResult') and 'DOCTYPE' not in pg.inner_text('#modelResult')
+ pg.route('**/admin/model-tests/*',lambda r:r.fulfill(status=502,content_type='text/html',body='<!DOCTYPE html>proxy'),times=1)
+ pg.click('text=Tes & gunakan')
+ pg.wait_for_selector('.entry:has-text("gemini-helium")',timeout=9000)
+ assert len(seen)==1
  key=c.post('/admin/clients',json=dict(name='demo',quota=50)).json()['key']
  pg.click('nav >> text=Playground')
  pg.fill('[name=key]',key)
