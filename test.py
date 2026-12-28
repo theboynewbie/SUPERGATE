@@ -1,0 +1,84 @@
+import os
+os.environ.update(ADMIN_TOKEN='a'*40, MASTER_KEY='b'*40, DB=':memory:')
+from fastapi.testclient import TestClient
+import app, httpx
+from unittest.mock import patch
+c=TestClient(app.app)
+assert c.get('/admin').status_code==401
+c.headers['Authorization']='Bearer '+'a'*40
+assert c.post('/admin/safety',json=dict(free_only=False)).is_success
+for p in ['Groq','OpenAI']:
+    assert c.post('/admin/routes',json=dict(provider=p,model=p,secret='fake')).is_success
+key=c.post('/admin/clients',json=dict(name='test',quota=2)).json()['key']
+assert key.startswith("sg_")
+assert key not in c.get('/admin').text
+c.headers['Authorization']='Bearer '+key
+assert len(c.get('/v1/models').json()['data'])==3
+async def mock(self,req,**kw):
+    if 'groq' in req.url.host:
+        return httpx.Response(429)
+    if b'"stream":true' in req.content:
+        return httpx.Response(200,text='data: [DONE]\n\n',headers={'content-type':'text/event-stream'})
+    return httpx.Response(200,json={'usage':{'total_tokens':5}})
+with patch.object(httpx.AsyncClient,'send',mock):
+    def call(stream=False):
+        return c.post('/v1/chat/completions',json=dict(model='auto',messages=[dict(role='user',content='Hi')],stream=stream))
+    assert call().headers['x-supergate-provider']=='OpenAI'
+    assert '[DONE]' in call(True).text
+    assert call().status_code==429
+c.headers['Authorization']='Bearer '+'a'*40
+assert c.get('/admin').json()['daily'][0]['total']==3
+assert c.post('/admin/clients',json={'id':1}).is_success
+c.headers['Authorization']='Bearer '+key
+assert c.get('/v1/models').status_code==401
+print('OK')
+admin='Bearer '+'a'*40
+c.headers['Authorization']=admin
+for i in [1,2]:
+    assert c.post('/admin/pool',json=dict(id=i,tier='free' if i==1 else 'paid',coding=True,rpd=3,rpm=0)).is_success
+assert c.get('/admin').json()['budgets']['Groq']['wait']>0
+key=c.post('/admin/clients',json=dict(name='pool',quota=50)).json()['key']
+def ask(model='pool'):
+    c.headers['Authorization']='Bearer '+key
+    return c.post('/v1/chat/completions',json=dict(model=model,messages=[dict(role='user',content='Hi')]))
+with patch.object(httpx.AsyncClient,'send',mock):
+    assert ask().status_code==429
+    c.headers['Authorization']=admin
+    assert c.post('/admin/pool',json=dict(strategy='smart',paid=True)).is_success
+    assert ask('coding').status_code==200
+    assert ask().status_code==429
+    assert ask('OpenAI').status_code==429
+    assert app.budgets()['OpenAI']['used']==3
+    assert app.budgets()['OpenAI']['tpm']==10
+    app.sql("UPDATE budgets SET day='2020-01-01',until_ts=0")
+    assert ask().status_code==200
+    assert app.budgets()['Groq']['wait']>0
+    assert app.budgets()['OpenAI']['used']==1
+    app.sql('UPDATE budgets SET rpm=1')
+    assert ask().status_code==429
+print('Pool OK')
+app.sql('UPDATE budgets SET rpm=0,until_ts=0,used=0')
+app.sql("UPDATE members SET tier='free'")
+app.sql("UPDATE policy SET strategy='round'")
+for expected in ['Groq','OpenAI','Groq']:
+    route=app.candidates('pool','')[0]
+    assert route['provider']==expected
+    assert app.reserve(route,'pool')
+app.sql("UPDATE policy SET strategy='smart'")
+assert app.candidates('pool','')[0]['provider']=='OpenAI'
+assert app.candidates('coding','s1')==app.candidates('coding','s1')
+assert app.reserve(app.candidates('pool','')[0],'pool')
+assert app.reserve(app.candidates('pool','')[0],'pool')
+last=app.candidates('pool','')[0]
+assert app.reserve(last,'pool')
+assert app.reserve(last,'pool') is None
+print('Routing OK')
+c.headers['Authorization']=admin
+assert c.post('/admin/safety',json=dict(free_only=True)).is_success
+app.sql("UPDATE members SET tier='paid'")
+app.sql("UPDATE budgets SET until_ts=0,used=0,rpm=0")
+for name in ['pool','coding','auto','Groq','OpenAI']:
+    assert ask(name).status_code==404
+assert [x['id'] for x in c.get('/v1/models').json()['data']]==['auto']
+assert app.budgets()['Groq']['used']==0
+print('Free only OK')

@@ -1,0 +1,162 @@
+<!doctype html><html lang=id><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Supergate · AI Gateway</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6fa;color:#17243d;font:15px/1.5 system-ui}main{width:min(1120px,92%);margin:auto}header,.flex,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.flex{justify-content:space-between}header{padding:22px 0;border-bottom:1px solid #dde2ef}strong{font-size:22px;letter-spacing:-1px}i{font-style:normal;background:#5846ec;color:white;border-radius:12px;padding:5px 10px;margin-right:9px}small,label,p,td{color:#586880}h1{letter-spacing:-1.2px;margin:30px 0 4px}h2{font-size:18px;margin:0 0 14px}section,dialog{background:white;border:1px solid #e3e6ef;border-radius:18px;padding:24px;margin:18px 0;overflow:auto;box-shadow:0 4px 14px #21305705}dialog,#login{width:min(430px,94%);margin:auto}#login{margin-top:12vh}dialog::backdrop{background:#14234277}button,input,select{font:inherit;border:1px solid #dfe3ed;padding:10px 14px;border-radius:10px;background:white;color:inherit}input,select{width:100%;margin:5px 0 16px}button{cursor:pointer;font-weight:600;font-size:14px}button:hover{border-color:#5944df}.primary,.on{background:#5744de;color:white;border-color:transparent}nav{margin-top:24px;gap:6px}nav button{background:transparent;border:none}table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}th,td{font-size:14px;padding:13px 10px;border-bottom:1px solid #edf0f6}th{background:#f7f8fc}td button{padding:5px 9px;margin-right:5px}em{font-style:normal;color:#087559;background:#dcf8ef;border-radius:24px;padding:4px 10px;font-size:13px}.off,#error{color:#a33624;background:#ffede7}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.grid section{margin-bottom:0}b{font-size:29px;display:block}code{overflow-wrap:anywhere;color:#5443ce}#chart{display:flex;height:170px;gap:4%;align-items:end;text-align:center;font-size:12px;color:#65728a}#chart div{flex:1}span{display:block;background:linear-gradient(#7562fa,#bdb4ff);border-radius:6px;margin:6px auto;width:70%}footer{padding:20px 0 50px} @media(max-width:680px){.grid{grid-template-columns:1fr 1fr}section{padding:14px}nav button{padding:8px}#chart{gap:1%}}
+textarea{display:block;width:100%;font:inherit;padding:12px;border:1px solid #dfe3ed;border-radius:10px;margin:6px 0 16px}button:disabled{opacity:.55}</style>
+<main><header><strong><i>◈</i>Supergate</strong><small>AI GATEWAY &nbsp; / &nbsp; 2.1</small><button id=exit hidden>Keluar</button></header>
+<section id=login><h2>Masuk ke Supergate</h2><p>Gunakan token admin dari Portainer.</p><form id=signin><label>Token admin<input type=password required id=pass></label><button class=primary>Masuk</button></form><p id=error></p></section>
+<article hidden id=panel><nav></nav><div id=view></div><footer>Base URL &nbsp; <code id=url></code></footer></article>
+<dialog><form id=editor></form></dialog></main>
+<script>
+const $=s=>document.querySelector(s), esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+let token='',data,tab=0
+const titles=['Ringkasan','Provider','Kunci API','Aktivitas','Kuota pool','Playground'],modal=$('dialog')
+$('#url').textContent=location.origin+'/v1'
+async function api(path='',body){
+ const r=await fetch('/admin'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'})
+ if(!r.ok)throw Error((await r.json()).detail)
+ return r.json()
+}
+$('#signin').onsubmit=async e=>{
+ e.preventDefault();token=$('#pass').value
+ try{await load();$('#login').hidden=true;$('#panel').hidden=$('#exit').hidden=false;$('#pass').value=''}catch(e){$('#error').textContent=e.message}
+}
+$('#exit').onclick=()=>location.reload()
+const table=(cols,rows,empty)=>rows.length?'<table><tr>'+cols.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</table>':'<p>'+empty+'</p>'
+const badge=(ok,t)=>'<em class="'+(ok?'':'off')+'">'+t+'</em>'
+function render(i){
+ tab=i
+ $('nav').innerHTML=titles.map((t,j)=>'<button class="'+(j===i?'on':'')+'" onclick="render('+j+')">'+t+'</button>').join('')
+ let h='<div class=flex><h1>'+titles[i]+'</h1><button onclick="refresh()">↻ Perbarui</button></div>'
+ const d=new Date(),days=Array.from({length:7},(_,j)=>new Date(+d-(6-j)*86400000).toISOString().slice(0,10))
+ const stats=days.map(day=>data.daily.find(x=>x.day===day)||{day,total:0,success:0,tokens:0}),today=stats[6]
+ if(i===5){$('#view').innerHTML=h+playground();return}
+ if([0,1,4].includes(i))h+=safety()
+ if(i===4){$("#view").innerHTML=h+poolView();return}
+ if(!i){
+ h+='<small>Hari ini · UTC</small><div class=grid>'+[['Percobaan',today.total],['Berhasil',today.success],['Token tercatat',today.tokens],['Rute aktif',data.routes.filter(x=>x.active).length]].map(([t,n])=>'<section><small>'+t+'</small><b>'+n.toLocaleString('id-ID')+'</b></section>').join('')+'</div>'
+ if(!data.routes.length)h+='<section><h2>Hubungkan provider pertama</h2><p>Tambahkan model AI, lalu buat kunci API untuk aplikasi kamu.</p><button class=primary onclick="render(1);edit()">Tambah provider</button></section>'
+ h+='<section><h2>Percobaan ke provider · 7 hari</h2><div id=chart>'+stats.map(x=>'<div>'+x.total+'<span style="height:'+Math.max(3,112*x.total/Math.max(1,...stats.map(s=>s.total)))+'px"></span>'+x.day.slice(5).split('-').reverse().join('/')+'</div>').join('')+'</div></section>'
+ }
+ if(i===1||i===2){
+ const p=i===1
+ h+='<section><div class=flex><h2>'+(p?'Urutan failover':'Akses aplikasi')+'</h2><button class=primary onclick="edit()">+ '+(p?'Tambah provider':'Buat kunci')+'</button></div><p>'+(p?'Model auto mengirim prompt ke rute aktif dari atas ke bawah jika perlu mencoba lagi.':'Kuota direset pukul 00.00 UTC. Satu panggilan chat dihitung sekali, termasuk jika gagal.')+'</p>'
+ h+=table(p?['Provider','ID model','Status','Tindakan']:['Aplikasi','Terpakai / hari','Status','Tindakan'],(p?data.routes:data.clients).map(x=>[esc(p?x.provider:x.name),p?esc(x.model):x.used+' / '+x.quota,badge(x.active,x.active?'Aktif':'Nonaktif'),(p?'<button onclick="probe('+x.id+',this)">Cek koneksi</button>':'')+'<button onclick="act('+x.id+',false)">'+(x.active?'Jeda':'Aktifkan')+'</button><button onclick="act('+x.id+',true)">Hapus</button>']),'Belum ada data.')+'</section>'
+ }else h+='<section><h2>Aktivitas terbaru</h2>'+table(['Waktu UTC','Aplikasi','Provider','HTTP','Durasi','Token'],data.events.slice(0,i?25:5).map(x=>[x.ts,esc(x.name),esc(x.provider),badge(x.status===200,x.status),x.ms+' ms',x.tokens]),'Belum ada permintaan.')+'</section>'
+ if(i===1)h+=healthView()
+ $('#view').innerHTML=h
+}
+async function load(){data=await api();render(tab)}
+function refresh(){load().catch(e=>alert(e.message))}
+const path=()=>tab===1?'/routes':'/clients'
+async function act(id,del){if(del&&!confirm('Hapus permanen?'))return;try{await api(path(),{id,delete:del});refresh()}catch(e){alert(e.message)}}
+function edit(){
+ const f=$('#editor')
+ f.innerHTML=(tab===1?'<h2>Tambah provider</h2><label>Provider<select name=provider onchange="resetModels()">'+data.providers.map(p=>'<option>'+p+'</option>').join('')+'</select></label><label>API key provider<input type=password name=secret required autocomplete=off oninput="resetModels()"></label><button type=button onclick="discover()">Cek koneksi &amp; ambil model</button><p id=probe role=status></p><select hidden id=pick onchange="this.form.elements.model.value=this.value"></select><label>ID model<input required name=model list=suggest placeholder="ID model chat"></label><datalist id=suggest></datalist>':'<h2>Buat kunci API</h2><label>Nama aplikasi<input required name=name maxlength=60></label><label>Permintaan per hari<input type=number min=1 max=99999999 required name=quota value=100></label>')+'<div class=flex><button type=button onclick="modal.close()">Batal</button><button class=primary>Simpan</button></div>'
+ f.onsubmit=async e=>{
+ e.preventDefault()
+ try{const v=await api(path(),Object.fromEntries(new FormData(f)))
+ if(v.key)f.innerHTML='<h2>Salin kunci sekarang</h2><p>Kunci hanya tampil sekali.</p><input readonly onclick="this.select()" value="'+v.key+'"><button type=button onclick="modal.close()">Selesai</button>'
+ else modal.close()
+ refresh()}catch(e){alert(e.message)}
+ }
+ modal.showModal()
+}
+modal.onclose=()=>$('#editor').replaceChildren()
+const strategies={smart:'Persentase pemakaian terendah',round:'Bergiliran',priority:'Urutan provider'}
+function poolView(){
+ const cfg=data.policy,b=data.budgets
+ const names=[...new Set(data.routes.filter(x=>x.active&&(x.tier==='free'||(!cfg.free_only&&cfg.paid&&x.tier==='paid'))).map(x=>x.provider))]
+ const sum=f=>names.reduce((n,p)=>n+f(b[p]),0)
+ const total=sum(x=>x.rpd),left=sum(x=>Math.max(0,x.rpd-x.used))
+ const ready=sum(x=>x.wait||x.rpm&&x.recent>=x.rpm?0:Math.max(0,x.rpd-x.used))
+ return `<section><div class=flex><h2>Kuota gabungan · model <code>pool</code></h2><button onclick="settings()">Strategi</button></div>
+ <b>${left.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')}</b>
+ <progress style="width:100%;accent-color:#5744de" value="${left}" max="${total||1}"></progress>
+ <p>Sisa percobaan lokal hari ini · ${ready} pada provider yang siap · reset 00.00 UTC</p>
+ ${badge(cfg.free_only||!cfg.paid,!cfg.free_only&&cfg.paid?'Berbayar diizinkan':'Hanya label gratis')} &nbsp; ${strategies[cfg.strategy]}
+ <p>Batas manual per provider, termasuk trafik dari luar pool melalui Supergate. Cek tarif di akun provider sebelum memberi label gratis. </p>
+ </section><section><h2>Rute dan batas provider</h2>${table(['Provider / Model','Pool','Hari ini','RPM','TPM','Status',''],data.routes.map(x=>{
+ const z=b[x.provider]
+ const status=!x.active?'Nonaktif':z.wait?'Jeda '+z.wait+' dtk':z.rpd&&z.used>=z.rpd?'Batas harian':z.rpm&&z.recent>=z.rpm?'Batas RPM':'Siap'
+ return [esc(x.provider)+'<br><small>'+esc(x.model)+'</small>',({off:'Di luar',free:'Gratis',paid:'Berbayar'})[x.tier]+(x.coding&&x.tier!='off'?' · coding':''),z.used+' / '+(z.rpd||'∞'),z.recent+' / '+(z.rpm||'∞'),z.tpm,badge(status==='Siap',status),'<button onclick="settings('+x.id+')">Atur</button>']
+ }),'Tambahkan rute di menu Provider terlebih dahulu.')}
+ <p>Semua kunci dari provider yang sama berbagi angka pada tabel. RPM dan TPM dihitung selama 60 detik. TPM hanya mencakup token yang dilaporkan.</p></section>`
+}
+function settings(id){
+ const x=data.routes.find(v=>v.id===id), z=x&&data.budgets[x.provider], f=$('#editor')
+ f.innerHTML=(x?`<h2>${esc(x.provider)} · ${esc(x.model)}</h2>
+ <label>Keanggotaan rute<select name=tier><option value=off>Di luar pool</option><option value=free>Gratis (sudah saya cek)</option><option value=paid>Berbayar</option></select></label>
+ <label><input style="width:auto" type=checkbox name=coding ${x.coding?'checked':''}> Mendukung coding dan tool calling</label>
+ <p>Batas di bawah berlaku untuk semua rute ${esc(x.provider)}, termasuk auto.</p>
+ <label>Percobaan per hari<input type=number name=rpd min=0 required value="${z.rpd}"></label>
+ <label>Percobaan per menit (0 tanpa batas)<input type=number name=rpm min=0 required value="${z.rpm}"></label>`:
+ `<h2>Strategi pool dan coding</h2><select name=strategy>${Object.entries(strategies).map(([k,v])=>'<option value="'+k+'">'+v+'</option>').join('')}</select>
+ <label><input style="width:auto" type=checkbox name=paid ${data.policy.free_only?'disabled':data.policy.paid?'checked':''}> Izinkan rute berbayar setelah gratis</label><p>Label tarif ditentukan admin. Provider tetap bisa mengenakan biaya.</p>`)+
+ '<div class=flex><button type=button onclick="modal.close()">Batal</button><button class=primary>Simpan</button></div>'
+ f.querySelector('select').value=x?x.tier:data.policy.strategy
+ f.onsubmit=async e=>{
+ e.preventDefault()
+ const form=new FormData(f)
+ try{await api('/pool',{...Object.fromEntries(form),id,paid:form.has('paid'),coding:form.has('coding')});modal.close();refresh()}catch(e){alert(e.message)}
+ }
+ modal.showModal()
+}
+setInterval(()=>{if(data&&!modal.open&&!document.hidden&&[0,1,3,4].includes(tab))load().catch(()=>{})},10000)
+function safety(){
+ const on=data.policy.free_only
+ return `<section><div class=flex><strong style="font-size:17px">Mode gratis global ${badge(on,on?'Aktif':'Nonaktif')}</strong><button onclick="toggleSafety()">${on?'Nonaktifkan':'Aktifkan'}</button></div><p>${on?'Hanya rute berlabel Gratis yang bisa menerima chat. Atur label di Kuota pool.':'Auto dan ID langsung dapat memakai seluruh rute aktif.'} Cek tarif di akun provider. Label manual tidak menjamin biaya nol.</p></section>`
+}
+async function toggleSafety(){
+ if(data.policy.free_only&&!confirm('Izinkan auto dan ID langsung memakai rute berbayar atau tanpa label?'))return
+ try{await api('/safety',{free_only:!data.policy.free_only});await load()}catch(e){alert(e.message)}
+}
+async function discover(){
+ const f=$('#editor'),v=Object.fromEntries(new FormData(f)),out=$('#probe')
+ out.textContent='Mengambil model…'
+ try{
+ const {models}=await api('/discover',{provider:v.provider,secret:v.secret})
+ if(!out.isConnected||v.provider!==f.elements.provider.value||v.secret!==f.elements.secret.value)return
+ out.textContent='Terhubung · '+models.length+' model. Pilih model chat atau isi ID sendiri.'
+ $('#suggest').replaceChildren(...models.map(x=>new Option(x,x)))
+ $('#pick').replaceChildren(new Option('Pilih model…',''),...models.map(x=>new Option(x,x)))
+ $('#pick').hidden=false
+ }catch(e){out.textContent=e.message}
+}
+function resetModels(){
+ $('#pick').hidden=true;$('#suggest').replaceChildren();$('#probe').textContent='';$('#editor').elements.model.value=''
+}
+async function probe(id,btn){
+ btn.disabled=true;btn.textContent='Mengecek…'
+ try{
+ const res=await api('/discover',{id})
+ const x=data.routes.find(x=>x.id===id)
+ alert('Daftar model dapat diakses. '+(res.models.includes(x.model)?'ID terdaftar.':'ID tidak ditemukan di daftar.')+' Uji akses chat di Playground.')
+ }catch(e){alert(e.message)}finally{refresh()}
+}
+function healthView(){
+ return '<section><h2>Kesehatan dan batas provider</h2><p>Cek koneksi membaca daftar model. Status Chat berasal dari permintaan terakhir. Header batas yang tersedia ditampilkan apa adanya, bukan saldo harian.</p>'+table(['Rute','Sumber','HTTP','Terakhir · UTC','Header provider'],data.checks.map(v=>{
+ const r=data.routes.find(x=>x.id===v.route)
+ return [esc(r?.provider)+'<br><small>'+esc(r?.model)+'</small>',v.source,badge(v.status===200,v.status),v.stamp,Object.entries(JSON.parse(v.limits)).map(([k,x])=>esc(k)+' · '+esc(x)).join('<br>')||'Tidak tersedia']
+ }),'Klik Cek koneksi pada rute atau kirim chat untuk melihat hasil.')+'</section>'
+}
+function playground(){
+ return `<section><h2>Uji chat</h2><p>Permintaan memakai kuota aplikasi dan dikirim ke provider. Biaya dapat berlaku. Kunci hanya dipakai di halaman ini.</p>
+ <form id=play onsubmit="sendChat(event)"><label>Kunci aplikasi (sg_…)<input name=key required type=password autocomplete=off placeholder="Gunakan kunci dari menu Kunci API"></label>
+ <label>Model<select name=model>${[...new Set(['coding','pool','auto',...data.routes.filter(x=>x.active&&(!data.policy.free_only||x.tier==='free')).map(x=>x.model)])].map(m=>'<option>'+esc(m)+'</option>').join('')}</select></label>
+ <label>Pesan<textarea required name=prompt rows=4 placeholder="Tulis pesan untuk menguji model…"></textarea></label><button class=primary>Kirim</button></form>
+ <p id=info role=status></p><div id=answer style="white-space:pre-wrap;overflow-wrap:anywhere"></div></section>`
+}
+async function sendChat(e){
+ e.preventDefault()
+ const form=e.target,btn=form.querySelector('button'),out=$('#answer'),status=$('#info'),v=Object.fromEntries(new FormData(form))
+ btn.disabled=true;out.textContent='';status.textContent='Menunggu respons…'
+ try{
+ const r=await fetch('/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+v.key.trim(),'Content-Type':'application/json'},body:JSON.stringify({model:v.model,messages:[{role:'user',content:v.prompt}]})})
+ const j=await r.json()
+ if(!r.ok)throw Error(j.detail||'HTTP '+r.status)
+ status.textContent=r.headers.get('X-Supergate-Provider')+' · '+(j.model||v.model)+' · '+(j.usage?.total_tokens??'—')+' token'
+ data=await api();out.textContent=j.choices?.[0]?.message?.content||'Provider tidak mengembalikan teks.'
+ }catch(err){status.textContent=err.message}finally{btn.disabled=false}
+}
+</script></html>

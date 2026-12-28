@@ -1,0 +1,376 @@
+import os, sqlite3, secrets, hashlib, base64, time, json
+from pathlib import Path
+import httpx
+from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi.responses import FileResponse, StreamingResponse, Response
+from cryptography.fernet import Fernet
+
+admin = os.environ['ADMIN_TOKEN']
+master = os.environ['MASTER_KEY']
+if min(len(admin),len(master)) < 32 or admin == master:
+    raise RuntimeError('Gunakan dua rahasia berbeda, minimal 32 karakter')
+vault = Fernet(base64.urlsafe_b64encode(hashlib.sha256(master.encode()).digest()))
+db = sqlite3.connect(os.getenv('DB','data.db'), isolation_level=None,check_same_thread=False)
+db.row_factory = sqlite3.Row
+sql = db.execute
+sql("""
+CREATE TABLE IF NOT EXISTS routes(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT, model TEXT, secret BLOB, active INTEGER DEFAULT 1)
+""")
+sql("""CREATE TABLE IF NOT EXISTS clients(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, digest TEXT UNIQUE, quota INTEGER,
+ day TEXT, used INTEGER DEFAULT 0, active INTEGER DEFAULT 1)""")
+sql("""CREATE TABLE IF NOT EXISTS events(
+ id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP, name TEXT,
+ provider TEXT, status INTEGER, ms INTEGER, tokens INTEGER)""")
+hosts = dict(OpenAI='https://api.openai.com/v1', Groq='https://api.groq.com/openai/v1',
+             OpenRouter='https://openrouter.ai/api/v1', Gemini='https://generativelanguage.googleapis.com/v1beta/openai',
+             DeepSeek='https://api.deepseek.com/v1')
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+def rows(query):
+    return list(map(dict,sql(query)))
+
+from email.utils import parsedate_to_datetime
+sql("""CREATE TABLE IF NOT EXISTS budgets(
+ provider TEXT PRIMARY KEY, rpd INTEGER DEFAULT 0, rpm INTEGER DEFAULT 0,
+ day TEXT, used INTEGER DEFAULT 0, until_ts INTEGER DEFAULT 0)""")
+sql("""CREATE TABLE IF NOT EXISTS members(
+ route INTEGER PRIMARY KEY, tier TEXT, coding INTEGER)""")
+sql("CREATE TABLE IF NOT EXISTS traffic(id INTEGER PRIMARY KEY AUTOINCREMENT,provider TEXT, ts INTEGER, tokens INTEGER DEFAULT 0)")
+sql("CREATE INDEX IF NOT EXISTS traffic_time ON traffic(ts)")
+sql("CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY, strategy TEXT, paid INTEGER)")
+sql("INSERT OR IGNORE INTO policy VALUES(1,'smart',0)")
+for provider in hosts:
+    sql('INSERT OR IGNORE INTO budgets(provider) VALUES(?)',(provider,))
+
+sql("CREATE TABLE IF NOT EXISTS turns(model TEXT PRIMARY KEY,provider TEXT)")
+
+sql("CREATE TABLE IF NOT EXISTS safety(id INTEGER PRIMARY KEY, free_only INTEGER)")
+sql("INSERT OR IGNORE INTO safety VALUES(1,1)")
+sql("""CREATE TABLE IF NOT EXISTS checks(
+ route INTEGER,source TEXT,status INTEGER,stamp TEXT,limits TEXT,PRIMARY KEY(route,source))""")
+
+def observe(route,source,status,headers=None):
+    fields=('limit-requests','remaining-requests','reset-requests',
+            'limit-tokens','remaining-tokens','reset-tokens','limit','remaining','reset')
+    limits={}
+    if headers:
+        for field in fields:
+            val=headers.get('x-ratelimit-'+field) or headers.get('ratelimit-'+field)
+            if val:
+                limits[field]=val[:50]
+        if headers.get('retry-after'):
+            limits['retry-after']=headers['retry-after'][:50]
+    sql('INSERT OR REPLACE INTO checks VALUES(?,?,?,CURRENT_TIMESTAMP,?)',
+        (route,source,status,json.dumps(limits)))
+
+async def discover(body):
+    rid=body.get('id')
+    if isinstance(rid,int):
+        row=sql('SELECT * FROM routes WHERE id=?',(rid,)).fetchone()
+        if not row:
+            raise HTTPException(404,'Rute tidak ada')
+        p,k=row['provider'],vault.decrypt(row['secret']).decode()
+    else:
+        rid=None
+        p,k=str(body.get('provider','')),str(body.get('secret','')).strip()
+        if p not in hosts or not k or not k.isascii() or not k.isprintable():
+            raise HTTPException(400,'Isi kunci provider')
+    try:
+        async with httpx.AsyncClient(timeout=12,trust_env=False) as http:
+            headers={'Authorization':'Bearer '+k}
+            if p=='OpenRouter':
+                check=await http.get(hosts[p]+'/key',headers=headers)
+                if check.status_code!=200:
+                    if rid:
+                        observe(rid,'Model',check.status_code,check.headers)
+                    raise HTTPException(502,f'Pemeriksaan kunci ditolak (HTTP {check.status_code})')
+            res=await http.get(hosts[p]+'/models',headers=headers)
+        if res.status_code!=200:
+            if rid:
+                observe(rid,'Model',res.status_code,res.headers)
+            raise HTTPException(502,f'Daftar model ditolak (HTTP {res.status_code})')
+        obj=res.json()
+        items=obj.get('data',obj.get('models',[]))
+        names=set()
+        for item in items:
+            value=item.get('id') or item.get('name')
+            if isinstance(value,str) and value:
+                names.add(value.removeprefix('models/') if p=='Gemini' else value)
+        if not names:
+            raise ValueError
+    except (httpx.HTTPError,AttributeError,ValueError,TypeError):
+        if rid:
+            observe(rid,'Model',502)
+        raise HTTPException(502,'Tidak dapat membaca daftar model. Periksa koneksi dan izin kunci.')
+    if rid:
+        observe(rid,'Model',200,res.headers)
+    return dict(models=sorted(names))
+
+
+def policy():
+    return dict(sql('SELECT policy.*,free_only FROM policy JOIN safety USING(id)').fetchone())
+
+def budgets():
+    return {x['provider']:x for x in rows("""SELECT b.provider,rpd,rpm,
+        CASE WHEN day=date('now') THEN used ELSE 0 END used,
+        max(0,until_ts-unixepoch()) wait,
+        count(t.ts) recent,coalesce(sum(t.tokens),0) tpm
+        FROM budgets b LEFT JOIN traffic t ON b.provider=t.provider AND t.ts>unixepoch()-60
+        GROUP BY b.provider""")}
+
+def routes_list():
+    return rows("""SELECT id,provider,model,active,coalesce(tier,'off') tier,coalesce(coding,0) coding
+                   FROM routes LEFT JOIN members ON id=route ORDER BY id""")
+
+def configure(b):
+    if 'strategy' in b:
+        if b['strategy'] not in ('smart','priority','round'):
+            raise HTTPException(400,'Strategi tidak dikenal')
+        sql('UPDATE policy SET strategy=?,paid=?',(b['strategy'],b.get('paid') is True))
+        return
+    route=sql('SELECT provider FROM routes WHERE id=?',(b.get('id'),)).fetchone()
+    try:
+        daily,minute=int(b['rpd']),int(b['rpm'])
+    except (ValueError,TypeError,KeyError):
+        raise HTTPException(400,'Batas harus berupa angka')
+    if not route or b.get('tier') not in ('off','free','paid') or not 0<=daily<=100000000 or not 0<=minute<=1000000 or (not daily and b['tier']!='off'):
+        raise HTTPException(400,'Isi batas harian positif untuk anggota pool')
+    p=route[0]
+    if not daily and sql("""SELECT 1 FROM members JOIN routes ON route=id
+          WHERE provider=? AND id!=? AND tier!='off'""",(p,b['id'])).fetchone():
+        raise HTTPException(400,'Provider masih memiliki anggota pool')
+    sql("INSERT OR REPLACE INTO members VALUES(?,?,?)",(b['id'],b['tier'],b.get('coding') is True))
+    sql("UPDATE budgets SET rpd=?,rpm=? WHERE provider=?",(daily,minute,p))
+
+def available(b):
+    return not b['wait'] and (not b['rpd'] or b['used']<b['rpd']) and (not b['rpm'] or b['recent']<b['rpm'])
+
+def allowed(x,m,cfg):
+    if not x['active'] or (cfg['free_only'] and x['tier']!='free'):
+        return False
+    if m in ('pool','coding'):
+        return (x['tier']=='free' or (x['tier']=='paid' and cfg['paid'])) and (m!='coding' or x['coding'])
+    return m in ('auto',x['model'])
+
+def candidates(model,session):
+    cfg=policy()
+    budget=budgets()
+    choices=[x for x in routes_list() if allowed(x,model,cfg)]
+    if not choices:
+        raise HTTPException(404,'Tidak ada rute yang diizinkan. Cek mode gratis dan keanggotaan pool.')
+    choices=[x for x in choices if available(budget[x['provider']])]
+    if not choices:
+        raise HTTPException(429,'Semua rute sedang jeda atau mencapai batas lokal')
+    if model in ('pool','coding'):
+        last=sql('SELECT provider FROM turns WHERE model=?',(model,)).fetchone()
+        order=list(dict.fromkeys(x['provider'] for x in choices))
+        if last and last[0] in order:
+            i=order.index(last[0])+1
+            order=order[i:]+order[:i]
+        def score(x):
+            p=x['provider']
+            b=budget[p]
+            if cfg['strategy']=='priority':
+                rank=x['id']
+            elif cfg['strategy']=='round':
+                rank=order.index(p)
+            elif session:
+                rank=digest(session+':'+str(x['id']))
+            else:
+                rank=b['used']/max(1,b['rpd'])
+            return x['tier']=='paid',rank
+        choices.sort(key=score)
+    return choices
+
+def reserve(x,model):
+    current=next((v for v in routes_list() if v['id']==x['id']),None)
+    p=x['provider']
+    if not current or not allowed(current,model,policy()) or not available(budgets()[p]):
+        return None
+    sql("""UPDATE budgets SET used=CASE WHEN day=date('now') THEN used+1 ELSE 1 END,
+           day=date('now') WHERE provider=?""",(p,))
+    if model in ('pool','coding'):
+        sql('INSERT OR REPLACE INTO turns VALUES(?,?)',(model,p))
+    sql("DELETE FROM traffic WHERE ts<=unixepoch()-60")
+    return sql('INSERT INTO traffic(provider,ts) VALUES(?,unixepoch())',(p,)).lastrowid
+
+def cooldown(p,status,retry):
+    delay={402:3600,429:60}.get(status,15)
+    if retry:
+        try:
+            delay=int(retry) if retry.isdecimal() else int(parsedate_to_datetime(retry).timestamp()-time.time())+1
+        except (ValueError,TypeError,OverflowError):
+            pass
+    sql('UPDATE budgets SET until_ts=max(until_ts,unixepoch()+?) WHERE provider=?',(max(1,min(31536000,delay)),p))
+
+
+def bearer(r):
+    value = r.headers.get('authorization','')
+    return value[7:] if value.startswith('Bearer ') else ''
+
+def guard(r:Request):
+    if not secrets.compare_digest(bearer(r).encode(),admin.encode()):
+        raise HTTPException(401,'Token admin salah')
+
+def digest(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+def client(r):
+    c = sql('SELECT * FROM clients WHERE active=1 AND digest=?',(digest(bearer(r)),)).fetchone()
+    if not c:
+        raise HTTPException(401,'API key tidak aktif')
+    return c
+
+@app.get('/')
+async def home():
+    return FileResponse('index.html',headers={'Content-Security-Policy':"default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"})
+
+@app.get('/health')
+async def health():
+    return {'ok':True}
+
+@app.get('/admin')
+async def dashboard(auth=Depends(guard)):
+    return dict(checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),routes=routes_list(),budgets=budgets(),policy=policy(),
+        clients=rows("""SELECT id,name,active,quota,CASE WHEN day=date('now') THEN used ELSE 0 END used
+                        FROM clients ORDER BY id DESC"""),
+        events=rows('SELECT * FROM events ORDER BY id DESC LIMIT 25'),
+        daily=rows("""SELECT substr(ts,1,10) day,count(*) total,sum(status=200) success,sum(tokens) tokens
+                      FROM events WHERE ts>=date('now','-6 days') GROUP BY day"""))
+
+@app.post('/admin/{kind}')
+async def change(kind:str, body:dict, auth=Depends(guard)):
+    if kind=='discover':
+        return await discover(body)
+    if kind=='safety':
+        if not isinstance(body.get('free_only'),bool):
+            raise HTTPException(400)
+        sql('UPDATE safety SET free_only=?',(body['free_only'],))
+        if body['free_only']:
+            sql('UPDATE policy SET paid=0')
+        return {'ok':True}
+    if kind=='pool':
+        if body.get('paid') and policy()['free_only']:
+            raise HTTPException(400,'Mode gratis aktif')
+        configure(body)
+        return {'ok':True}
+    if kind not in ('routes','clients'):
+        raise HTTPException(404)
+    if isinstance(body.get('id'),int):
+        if body.get('delete') is True:
+            if kind=='routes':
+                sql('DELETE FROM members WHERE route=?',(body['id'],))
+                sql('DELETE FROM checks WHERE route=?',(body['id'],))
+            sql(f'DELETE FROM {kind} WHERE id=?',(body['id'],))
+        else:
+            sql(f'UPDATE {kind} SET active=1-active WHERE id=?',(body['id'],))
+    elif kind=='routes':
+        p,m,k = [str(body.get(x,'')).strip() for x in ('provider','model','secret')]
+        if p not in hosts or not 0<len(m)<=150 or m in ('auto','pool','coding') or not k.isascii() or not k.isprintable() or not k:
+            raise HTTPException(400,'Periksa provider, model dan kunci')
+        sql('INSERT INTO routes(provider,model,secret) VALUES(?,?,?)',(p,m,vault.encrypt(k.encode())))
+    else:
+        name,q = str(body.get('name','')).strip(),str(body.get('quota',''))
+        if not 0<len(name)<=60 or not q.isdecimal() or len(q)>8 or int(q)<1:
+            raise HTTPException(400,'Periksa nama dan kuota')
+        key = 'sg_'+secrets.token_urlsafe(32)
+        sql('INSERT INTO clients(name,digest,quota) VALUES(?,?,?)',(name,digest(key),int(q)))
+        return {'key':key}
+    return {'ok':True}
+
+@app.get('/v1/models')
+async def models(r:Request):
+    client(r)
+    cfg=policy()
+    names=list(dict.fromkeys(['auto']+[x['model'] for x in routes_list() if allowed(x,'auto',cfg)]))
+    names += [m for m in ('pool','coding') if any(allowed(x,m,policy()) for x in routes_list())]
+    return dict(object='list',data=[dict(id=n,object='model',owned_by='supergate',created=0) for n in names])
+
+def tokens(data):
+    try:
+        return max(0,min(int(json.loads(data)['usage']['total_tokens']),10**10))
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return 0
+
+@app.post('/v1/chat/completions')
+async def chat(r:Request):
+    c=client(r)
+    raw=bytearray()
+    async for chunk in r.stream():
+        raw.extend(chunk)
+        if len(raw)>4194304:
+            raise HTTPException(413)
+    try:
+        body=json.loads(raw)
+    except (ValueError,RecursionError):
+        raise HTTPException(400)
+    if not isinstance(body,dict) or not isinstance(body.get('messages'),list) or not body['messages']:
+        raise HTTPException(400,'messages wajib diisi')
+    model=body.get('model','auto')
+    if any(k in body for k in ('models','route','provider','transforms','plugins')):
+        raise HTTPException(400,'Pemilihan rute dan plugin provider dikelola oleh Supergate')
+    sid=r.headers.get('x-supergate-session')
+    routes=candidates(model,str(c['id'])+':'+sid if sid else '')
+    if not sql("""UPDATE clients SET used=CASE WHEN day=date('now') THEN used+1 ELSE 1 END,
+               day=date('now') WHERE id=? AND active=1 AND (day IS NOT date('now') OR used<quota)""",(c['id'],)).rowcount:
+        raise HTTPException(429,'Kuota harian habis atau kunci dinonaktifkan')
+    sql("DELETE FROM events WHERE ts < datetime('now','-30 days')")
+    for route in routes:
+        p=route['provider']
+        attempt=reserve(route,model)
+        if attempt is None:
+            continue
+        secret=sql('SELECT secret FROM routes WHERE id=?',(route['id'],)).fetchone()[0]
+        start=time.monotonic()
+        def log(status,n=0):
+            sql('UPDATE traffic SET tokens=? WHERE rowid=? AND provider=? AND ts>unixepoch()-60',(n,attempt,p))
+            sql('INSERT INTO events(name,provider,status,ms,tokens) VALUES(?,?,?,?,?)',
+                (c['name'],p,status,int((time.monotonic()-start)*1000),n))
+        http=httpx.AsyncClient(timeout=90,trust_env=False)
+        streaming=False
+        try:
+            req=http.build_request('POST',hosts[p]+'/chat/completions',
+                headers={'Authorization':'Bearer '+vault.decrypt(secret).decode()},
+                json={**body,'model':route['model']})
+            res=await http.send(req,stream=True)
+            status=res.status_code
+            observe(route['id'],'Chat',status,res.headers)
+            if status!=200:
+                log(status)
+                if status in (402,408,429) or status>=500:
+                    cooldown(p,status,res.headers.get('retry-after'))
+                    continue
+                raise HTTPException(status if status>=400 else 502,'Permintaan ditolak oleh '+p)
+            headers={'X-Supergate-Provider':p}
+            if body.get('stream') and 'text/event-stream' in res.headers.get('content-type',''):
+                async def stream():
+                    n,code=0,499
+                    try:
+                        async for line in res.aiter_lines():
+                            if line.startswith('data:'):
+                                n=tokens(line[5:]) or n
+                            yield line+'\n'
+                        code=200
+                    except httpx.HTTPError:
+                        code=502
+                        raise
+                    finally:
+                        if code!=200:
+                            observe(route['id'],'Chat',code,res.headers)
+                        log(code,n)
+                        await http.aclose()
+                streaming=True
+                return StreamingResponse(stream(),media_type='text/event-stream',headers=headers)
+            data=await res.aread()
+            log(200,tokens(data))
+            return Response(data,media_type='application/json',headers=headers)
+        except httpx.HTTPError:
+            observe(route['id'],'Chat',502)
+            cooldown(p,502,None)
+            log(502)
+        finally:
+            if not streaming:
+                await http.aclose()
+    raise HTTPException(503,'Semua rute sedang tidak tersedia')

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "supergate": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Supergate",
+      "options": {
+        "baseURL": "http://127.0.0.1:4010/v1",
+        "apiKey": "{env:SUPERGATE_API_KEY}"
+      },
+      "models": {
+        "coding": {
+          "name": "Supergate Coding"
+        },
+        "pool": {
+          "name": "Supergate Pool"
+        }
+      }
+    }
+  },
+  "model": "supergate/coding",
+  "small_model": "supergate/coding",
+  "enabled_providers": [
+    "supergate"
+  ]
+}
