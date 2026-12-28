@@ -2,7 +2,23 @@
 
 Gateway AI self-hosted untuk OpenCode dengan dashboard Bahasa Indonesia, kuota gabungan, failover dan streaming.
 
-## Instalasi dari GitHub
+## Portainer lewat Git (Docker Standalone)
+
+Pilih **Stacks → Add stack → Repository**. Untuk stack yang sudah ada, pilih **Edit stack settings**.
+
+| Pengaturan | Nilai |
+|---|---|
+| Repository URL | `https://github.com/theboynewbie/SUPERGATE.git` |
+| Repository reference | `refs/heads/main` |
+| Compose path | `docker-compose.yml` |
+
+Tambahkan variabel **ADMIN_TOKEN** dan **MASTER_KEY**. Untuk instalasi baru, jalankan `openssl rand -hex 32` dua kali dan gunakan hasil yang berbeda. Saat memperbarui, pertahankan kunci dan volume lama.
+
+Pilih **Deploy the stack** atau **Pull and redeploy**. Compose membangun image dari Dockerfile di repo. Server memerlukan akses ke Docker Hub dan PyPI. Jika Portainer tidak mendukung build dari Git, gunakan cara manual di bawah.
+
+Port 4010 hanya dibuka di localhost secara default. Dari laptop jalankan `ssh -N -L 4010:127.0.0.1:4010 user@IP_SERVER` lalu buka http://127.0.0.1:4010. Cek status di http://127.0.0.1:4010/health.
+
+## Alternatif dengan image lokal dan portainer.yml
 Jalankan di server Docker yang dikelola Portainer.
 
 ```bash

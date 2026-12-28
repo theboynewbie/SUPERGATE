@@ -1,0 +1,22 @@
+services:
+  supergate:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${BIND_IP:-127.0.0.1}:4010:4010"
+    environment:
+      DB: /data/${DB_FILE:-supergate.db}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?Isi ADMIN_TOKEN}
+      MASTER_KEY: ${MASTER_KEY:?Isi MASTER_KEY}
+    volumes:
+      - data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:4010/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  data:
