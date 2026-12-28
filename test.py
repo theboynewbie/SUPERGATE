@@ -125,6 +125,7 @@ with patch.object(httpx.AsyncClient,'send',gemini):
     assert app.budgets()['Gemini']['used']==5
 print('Gemini quick setup OK')
 
+app.sql("UPDATE policy SET strategy='priority'")
 # A and B share a project, C is independent. A 120s cooldown must not hold the client.
 c.headers.pop('Authorization',None)
 app.sql("UPDATE budgets SET until_ts=0 WHERE provider='Gemini'")
@@ -154,6 +155,50 @@ with patch.object(httpx.AsyncClient,'send',failover):
     app.sql('UPDATE gemini_wait SET until_ts=0')
     assert ask('pool').status_code==200 and calls[-2:]==[a,third]
 print('Project failover OK')
+
+# Three keys, two independent projects. The earlier unassigned attempts
+# remain in today's total. Exercise routing and the dashboard together.
+app.sql('UPDATE gemini_wait SET until_ts=0')
+c.headers.pop('Authorization',None)
+dashboard=c.get('/admin').json()['budgets']['Gemini']
+assert dashboard['combined']['rpd']==dashboard['pool']['rpd']==200
+assert dashboard['combined']['used']==dashboard['used']
+assert dashboard['pool']['ready']==200-dashboard['used']
+app.sql("SAVEPOINT quota_test")
+calls.clear()
+async def transient(self,request,**kw):
+    key=request.headers['Authorization'][7:]
+    calls.append(key)
+    return httpx.Response(503 if key==a else 200,json={'choices':[]})
+with patch.object(httpx.AsyncClient,'send',transient):
+    assert ask('auto').status_code==200 and calls==[a,b]
+    assert app.routes_list(3)[0]['project_wait']>0
+    assert not app.routes_list(4)[0]['project_wait']
+app.sql('ROLLBACK TO quota_test')
+app.sql("DELETE FROM gemini_daily")
+app.sql("DELETE FROM traffic")
+app.sql("DELETE FROM route_turn")
+app.sql("UPDATE budgets SET used=0,rpd=2,rpm=0 WHERE provider='Gemini'")
+app.sql("UPDATE policy SET strategy='round'")
+def take(model):
+    route=app.candidates(model,'')[0]
+    assert app.reserve(route,model)
+    return route['id']
+assert [take('auto'),take('auto'),take('auto'),take('auto')]==[3,4,5,5]
+try:
+    app.candidates('auto','')
+    raise AssertionError('Exhausted projects must not accept more calls')
+except app.HTTPException as exc:
+    assert exc.status_code==429
+app.sql("UPDATE budgets SET rpd=100,rpm=1 WHERE provider='Gemini'")
+app.sql('DELETE FROM traffic')
+app.sql("UPDATE policy SET strategy='smart'")
+assert take('pool') in (3,4)
+assert take('pool')==5
+app.sql('ROLLBACK TO quota_test')
+app.sql('RELEASE quota_test')
+app.sql("UPDATE policy SET strategy='smart'")
+print('Combined Gemini RPD, RPM, shared projects and rotation OK')
 
 # A new model is only on page two. Invalid or failed selections preserve the current route.
 app.sql('UPDATE gemini_wait SET until_ts=0')

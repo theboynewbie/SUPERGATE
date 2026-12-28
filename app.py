@@ -206,11 +206,25 @@ def assign_project(rid,project):
 
 detect=pk.detect
 
-def use_attempt(p):
+sql("""CREATE TABLE IF NOT EXISTS gemini_daily(
+    project TEXT PRIMARY KEY, day TEXT, used INTEGER NOT NULL)""")
+sql("CREATE TABLE IF NOT EXISTS gemini_minute(attempt INTEGER PRIMARY KEY, project TEXT)")
+sql("CREATE TABLE IF NOT EXISTS route_turn(route INTEGER PRIMARY KEY, attempt INTEGER, until_ts INTEGER DEFAULT 0)")
+
+def use_attempt(p,project='',rid=None):
     sql("""UPDATE budgets SET used=CASE WHEN day=date('now') THEN used+1 ELSE 1 END,
            day=date('now') WHERE provider=?""",(p,))
     sql("DELETE FROM traffic WHERE ts<=unixepoch()-60")
-    return sql('INSERT INTO traffic(provider,ts) VALUES(?,unixepoch())',(p,)).lastrowid
+    attempt=sql('INSERT INTO traffic(provider,ts) VALUES(?,unixepoch())',(p,)).lastrowid
+    if p=='Gemini' and rid is not None:
+        sql('INSERT OR REPLACE INTO route_turn(route,attempt) VALUES(?,?)',(rid,attempt))
+    if p=='Gemini':
+        sql("DELETE FROM gemini_minute WHERE attempt NOT IN (SELECT id FROM traffic)")
+        sql("INSERT INTO gemini_minute VALUES(?,?)",(attempt,project))
+        sql("""INSERT INTO gemini_daily VALUES(?,date('now'),1)
+               ON CONFLICT(project) DO UPDATE SET day=excluded.day,
+               used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END""",(project,))
+    return attempt
 
 async def quick_setup(b,progress=None):
     if progress is None:
@@ -250,7 +264,7 @@ async def _quick_setup(b,http,progress):
         for row in sql('SELECT id,secret FROM routes WHERE provider=?',(p,)):
             if secrets.compare_digest(vault.decrypt(row['secret']),k.encode()):
                 raise HTTPException(409,f"Sudah ada sebagai #{row['id']}. Gunakan Atur otomatis pada key itu.")
-    if not available(budgets()[p]) or project_wait(p,project):
+    if not available(route_budget(budgets()[p],project)) or project_wait(p,project):
         raise HTTPException(429,'Provider sedang dijeda atau batas lokal tercapai.')
     result=await discover(dict(provider=p,secret=k),client=http)
     if selected is not None:
@@ -281,11 +295,11 @@ async def _quick_setup(b,http,progress):
     chat_only=p in pk.EXTRA if selected is None else b.get('chat_only') is True
     base,headers=pk.connection(p,hosts[p],k)
     for m in options[:3]:
-        if not available(budgets()[p]) or project_wait(p,project):
+        if not available(route_budget(budgets()[p],project)) or project_wait(p,project):
             raise HTTPException(429,'Batas lokal tercapai.')
         if tier=='paid' and policy()['free_only']:
             raise HTTPException(403,'Mode gratis aktif.')
-        attempt=use_attempt(p)
+        attempt=use_attempt(p,project)
         prompt='Reply OK.' if chat_only else 'Call the ping tool once. No text.'
         payload=dict(model=m,messages=[dict(role='user',content=prompt)],max_tokens=1024)
         if p=='Gemini' and m=='gemini-helium':
@@ -377,23 +391,52 @@ def policy():
     return dict(sql('SELECT policy.*,free_only FROM policy JOIN safety USING(id)').fetchone())
 
 def budgets():
-    return {x['provider']:x for x in rows("""SELECT b.provider,rpd,rpm,
+    result={x['provider']:x for x in rows("""SELECT b.provider,rpd,rpm,
         CASE WHEN day=date('now') THEN used ELSE 0 END used,
         max(0,until_ts-unixepoch()) wait,
         count(t.ts) recent,coalesce(sum(t.tokens),0) tpm
         FROM budgets b LEFT JOIN traffic t ON b.provider=t.provider AND t.ts>unixepoch()-60
         GROUP BY b.provider""")}
 
+    # Older databases have only provider totals. Keep that usage as a shared
+    # debit until reset, without assigning it to an arbitrary project.
+    g=result['Gemini']
+    g['projects']={r['project']:r for r in rows("""
+        SELECT project,used FROM gemini_daily WHERE day=date('now') AND project!=''""")}
+    for r in rows("""SELECT project,count(*) recent,sum(tokens) tpm FROM traffic
+            JOIN gemini_minute ON attempt=id WHERE ts>unixepoch()-60 AND project!=''
+            GROUP BY project"""):
+        g['projects'].setdefault(r['project'],{'used':0}).update(r)
+    return result
+
+def route_budget(b,project):
+    if b['provider']!='Gemini' or not project:
+        return b
+    usage=b['projects'].get(project,{})
+    return dict(b,**{k:usage.get(k,0) for k in ('used','recent','tpm')})
+
+def combined_budget(b,routes):
+    if b['provider']!='Gemini':
+        return b
+    projects={x['project'] for x in routes if x['provider']=='Gemini' and x['project']}
+    count=max(1,len(projects))
+    # Unassigned attempts count once, even after project numbers are filled in.
+    out=dict(b,rpd=b['rpd']*count,rpm=b['rpm']*count)
+    for field in ('used','recent','tpm'):
+        out[field]=max(0,b[field]-sum(u.get(field,0) for key,u in b['projects'].items()
+                                      if key not in projects)) if projects else b[field]
+    return out
+
 def routes_list(rid=None):
     query="""SELECT id,provider,model,active,coalesce(tier,'off') tier,coalesce(coding,0) coding,
             coalesce(preferred,0) preferred,coalesce(calls,0) calls,coalesce(successes,0) successes,
             coalesce(total_tokens,0) total_tokens,coalesce(blocked,0) blocked,
-            coalesce(g.project,'') project,
-            CASE WHEN provider='Gemini' THEN max(0,coalesce(w.until_ts,
+            coalesce(g.project,'') project,coalesce(rt.attempt,0) last_turn,
+            CASE WHEN provider='Gemini' THEN max(0,coalesce(rt.until_ts,0)-unixepoch(),coalesce(w.until_ts,
             CASE WHEN g.project IS NULL OR g.project='' THEN (SELECT max(until_ts) FROM gemini_wait) END,0)-unixepoch())
             ELSE 0 END project_wait
             FROM routes LEFT JOIN members ON id=members.route LEFT JOIN keyinfo ON id=keyinfo.route
-            LEFT JOIN gemini_routes g ON g.route=id LEFT JOIN gemini_wait w ON w.project=g.project"""
+            LEFT JOIN route_turn rt ON rt.route=id LEFT JOIN gemini_routes g ON g.route=id LEFT JOIN gemini_wait w ON w.project=g.project"""
     if rid is None:
         return rows(query+' ORDER BY preferred DESC,id')
     return list(map(dict,sql(query+' WHERE id=?',(rid,))))
@@ -434,9 +477,25 @@ def candidates(model,session):
     choices=[x for x in routes_list() if allowed(x,model,cfg)]
     if not choices:
         raise HTTPException(404,'Tidak ada rute yang diizinkan. Cek mode gratis dan keanggotaan pool.')
-    choices=[x for x in choices if not x['project_wait'] and available(budget[x['provider']])]
+    combined=combined_budget(budget['Gemini'],choices)
+    choices=[x for x in choices if not x['project_wait']
+             and available(route_budget(budget[x['provider']],x['project']))
+             and (x['provider']!='Gemini' or available(combined))]
+    budget['Gemini']=combined
     if not choices:
         raise HTTPException(429,'Semua rute sedang jeda atau mencapai batas lokal')
+    # Keep provider ordering and pricing tiers. Rotate compatible Gemini
+    # routes within their existing slots, including auto and exact model IDs.
+    if cfg['strategy']!='priority':
+        for tier in ('free','paid','off'):
+            slots=[i for i,x in enumerate(choices) if x['provider']=='Gemini' and x['tier']==tier]
+            def key_order(x):
+                if session and cfg['strategy']=='smart':
+                    return digest(session+':Gemini:'+str(x['id']))
+                return x['last_turn']
+            rotated=sorted((choices[i] for i in slots),key=key_order)
+            for i,x in zip(slots,rotated):
+                choices[i]=x
     if model in ('pool','coding'):
         last=sql('SELECT provider FROM turns WHERE model=?',(model,)).fetchone()
         order=list(dict.fromkeys(x['provider'] for x in choices))
@@ -460,22 +519,32 @@ def candidates(model,session):
     return choices
 
 def reserve(x,model):
+    cfg=policy()
     current=next(iter(routes_list(x['id'])),None)
     p=x['provider']
-    if not current or current["project_wait"] or current["project"]!=x["project"] or not allowed(current,model,policy()) or not available(budgets()[p]):
+    if not current or current["project_wait"] or current["project"]!=x["project"] or not allowed(current,model,cfg):
+        return None
+    b=budgets()[p]
+    if not available(route_budget(b,current['project'])):
+        return None
+    if p=='Gemini' and not available(combined_budget(b,[r for r in routes_list() if allowed(r,model,cfg)])):
         return None
     if model in ('pool','coding'):
         sql('INSERT OR REPLACE INTO turns VALUES(?,?)',(model,p))
-    return use_attempt(p)
+    return use_attempt(p,current["project"],current["id"])
 
-def cooldown(p,status,retry,project=""):
+def cooldown(p,status,retry,project="",rid=None):
     delay={402:3600,429:60}.get(status,15)
     if retry:
         try:
             delay=int(retry) if retry.isdecimal() else int(parsedate_to_datetime(retry).timestamp()-time.time())+1
         except (ValueError,TypeError,OverflowError):
             pass
-    if p=='Gemini' and status==429 and project:
+    if p=='Gemini' and rid is not None and (status>=500 or status==408):
+        sql('UPDATE route_turn SET until_ts=max(until_ts,unixepoch()+?) WHERE route=?',
+            (max(1,min(31536000,delay)),rid))
+        return
+    if p=='Gemini' and project:
         sql('''INSERT INTO gemini_wait VALUES(?,unixepoch()+?)
                ON CONFLICT(project) DO UPDATE SET until_ts=max(until_ts,excluded.until_ts)''',
             (project,max(1,min(31536000,delay))))
@@ -568,7 +637,26 @@ async def health():
 
 @app.get('/admin')
 async def dashboard(auth=Depends(guard)):
-    return dict(checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),quick=pk.QUICK,prefixes=pk.PREFIX,labels=pk.LABEL,routes=routes_list(),budgets=budgets(),policy=policy(),
+    routes=routes_list()
+    cfg=policy()
+    limits=budgets()
+    for r in routes:
+        if r['provider']=='Gemini':
+            z=route_budget(limits['Gemini'],r['project'])
+            r['usage']={k:z[k] for k in ('used','recent','tpm')}
+    g=limits['Gemini']
+    for name,mode in [('combined','auto'),('pool','pool')]:
+        eligible=[r for r in routes if r['provider']=='Gemini' and allowed(r,mode,cfg)]
+        total=combined_budget(g,eligible)
+        g[name]={k:total[k] for k in ('rpd','rpm','used','recent','tpm','wait','provider')}
+        ready={r['project'] for r in eligible if not r['project_wait']
+               and available(route_budget(g,r['project']))}
+        if any(r['project'] for r in eligible):
+            ready.discard('')
+        g[name]['ready']=min(max(0,total['rpd']-total['used']),
+            sum(max(0,g['rpd']-route_budget(g,k)['used']) for k in ready)) if available(total) else 0
+    del g['projects']
+    return dict(checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),quick=pk.QUICK,prefixes=pk.PREFIX,labels=pk.LABEL,routes=routes,budgets=limits,policy=cfg,
         clients=rows("""SELECT id,name,active,quota,CASE WHEN day=date('now') THEN used ELSE 0 END used
                         FROM clients ORDER BY id DESC"""),
         events=rows('SELECT * FROM events ORDER BY id DESC LIMIT 25'),
@@ -663,6 +751,7 @@ async def change(kind:str, body:dict, auth=Depends(guard)):
         if body.get('delete') is True:
             if kind=='routes':
                 sql('DELETE FROM gemini_routes WHERE route=?',(body['id'],))
+                sql('DELETE FROM route_turn WHERE route=?',(body['id'],))
                 sql('DELETE FROM keyinfo WHERE route=?',(body['id'],))
                 sql('DELETE FROM members WHERE route=?',(body['id'],))
                 sql('DELETE FROM checks WHERE route=?',(body['id'],))
@@ -803,7 +892,7 @@ async def chat(r:Request):
                     continue
                 if status in (402,408,429) or status>=500:
                     rate_limited |= status==429
-                    cooldown(p,status,res.headers.get('retry-after'),route['project'])
+                    cooldown(p,status,res.headers.get('retry-after'),route['project'],route['id'])
                     continue
                 raise HTTPException(status if status>=400 else 502,'Permintaan ditolak oleh '+p)
             headers={'X-Supergate-Provider':p}
@@ -843,7 +932,7 @@ async def chat(r:Request):
             return Response(data,media_type='application/json',headers=headers)
         except httpx.HTTPError:
             observe(route['id'],'Chat',502)
-            cooldown(p,502,None)
+            cooldown(p,502,None,route['project'],route['id'])
             log(502)
         finally:
             if not streaming:
