@@ -82,3 +82,34 @@ for name in ['pool','coding','auto','Groq','OpenAI']:
 assert [x['id'] for x in c.get('/v1/models').json()['data']]==['auto']
 assert app.budgets()['Groq']['used']==0
 print('Free only OK')
+
+# Quick setup uses a mocked catalog and a real routing decision for each attempt.
+c.headers['Authorization']=admin
+a,b='AIza-test-first','AIza-test-second'
+calls=[]
+limit=False
+async def gemini(self,req,**kw):
+    assert req.url.host=='generativelanguage.googleapis.com'
+    if req.method=='GET':
+        return httpx.Response(200,json={'data':[{'id':'models/gemini-3.1-flash-lite'}]})
+    if b'ping' in req.content:
+        return httpx.Response(200,json={'choices':[{'message':{'tool_calls':[{'function':{'name':'ping'}}]}}]})
+    key=req.headers['Authorization'][7:]
+    calls.append(key)
+    if limit:
+        return httpx.Response(429,headers={'retry-after':'60'})
+    return httpx.Response(401 if key==a else 200,json={'choices':[]})
+
+with patch.object(httpx.AsyncClient,'send',gemini):
+    assert c.post('/admin/quick',json=dict(secret=a)).status_code==400
+    assert c.post('/admin/routes',json=dict(provider='Gemini',secret=a,model='old')).is_success
+    assert c.post('/admin/quick',json=dict(id=3,confirmed=True)).json()['coding']
+    assert c.post('/admin/quick',json=dict(secret=b,confirmed=True)).is_success
+    assert c.post('/admin/quick',json=dict(secret=b,confirmed=True)).status_code==409
+    assert a not in c.get('/admin').text and b not in c.get('/admin').text
+    assert ask('coding').is_success and calls==[a,b]
+    limit=True
+    assert ask('pool').status_code==503 and calls==[a,b,b]
+    assert ask('auto').status_code==429 and calls==[a,b,b]
+    assert app.budgets()['Gemini']['used']==5
+print('Gemini quick setup OK')

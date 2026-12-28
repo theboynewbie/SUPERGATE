@@ -1,6 +1,6 @@
 services:
   supergate:
-    image: supergate:2.1
+    image: supergate:3.0
     pull_policy: never
     restart: unless-stopped
     ports:

@@ -7,16 +7,22 @@ from fastapi.responses import StreamingResponse
 os.environ.update(DB=':memory:',ADMIN_TOKEN=secrets.token_hex(32),MASTER_KEY=secrets.token_hex(32))
 import app
 mock=FastAPI()
-app.hosts['Groq']='http://127.0.0.1:14011'
+app.hosts['Gemini']='http://127.0.0.1:14011'
 seen=[]
 @mock.get('/models')
 async def models():
-    return {'data':[{'id':'sim-code'}]}
+    return {'data':[{'id':'models/gemini-3.1-flash-lite'},{'id':'embedding'}]}
 
 @mock.post('/chat/completions')
 async def reply(body:dict):
     tools=[t['function']['name'] for t in body.get('tools',[])]
     result=any(m['role']=='tool' and 'SUPERGATE_SAMPLE' in str(m) for m in body['messages'])
+    assert body['model']=='gemini-3.1-flash-lite'
+    if tools==['ping']:
+        return dict(choices=[dict(message=dict(tool_calls=[dict(function=dict(name='ping'))]))])
+    if result:
+        assert any(call.get('extra_content',{}).get('google',{}).get('thought_signature')=='sample-signature'
+                   for msg in body['messages'] for call in msg.get('tool_calls',[]))
     seen.append((tools,result))
     base=dict(id='chatcmpl-check',model='sim-code',created=int(time.time()))
     if not body.get('stream'):
@@ -26,7 +32,7 @@ async def reply(body:dict):
             return 'data: '+json.dumps(dict(**base,object='chat.completion.chunk',choices=[dict(index=0,delta=delta,finish_reason=reason)]))+'\n\n'
         yield chunk({'role':'assistant'})
         if 'read' in tools and not result and len(seen)<5:
-            yield chunk(dict(tool_calls=[dict(index=0,id='call_1',type='function',function=dict(name='read',arguments=json.dumps({'filePath':str(sample)})))]))
+            yield chunk(dict(tool_calls=[dict(index=0,id='call_1',extra_content={'google':{'thought_signature':'sample-signature'}},type='function',function=dict(name='read',arguments=json.dumps({'filePath':str(sample)})))]))
             yield chunk({},'tool_calls')
         else:
             yield chunk(dict(content='SUPERGATE_OK'))
@@ -47,9 +53,7 @@ c=httpx.Client(base_url='http://127.0.0.1:4010',headers={'Authorization':'Bearer
 if '--ui' in sys.argv:
     exec(Path('browser_test.py').read_text())
     sys.exit()
-assert c.post('/admin/routes',json=dict(provider='Groq',model='sim-code',secret='fake')).is_success
-assert c.post('/admin/discover',json=dict(id=1)).json()['models']==['sim-code']
-assert c.post('/admin/pool',json=dict(id=1,tier='free',coding=True,rpd=100,rpm=0)).is_success
+assert c.post('/admin/quick',json=dict(secret='AIza-local-test-only',confirmed=True)).json()['coding']
 key=c.post('/admin/clients',json=dict(name='demo',quota=100)).json()['key']
 with tempfile.TemporaryDirectory() as home:
     sample=Path(home)/'sample.txt'

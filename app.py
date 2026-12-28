@@ -109,6 +109,112 @@ async def discover(body):
     return dict(models=sorted(names))
 
 
+# Quick setup only considers explicitly supported chat models returned by the account.
+import asyncio
+from cryptography.fernet import InvalidToken
+setup_lock = asyncio.Lock()
+FLASH = ('gemini-3.1-flash-lite','gemini-3.5-flash-lite','gemini-2.5-flash-lite',
+         'gemini-3.8-flash','gemini-3.6-flash','gemini-3-flash-preview','gemini-2.5-flash')
+sql("""CREATE TABLE IF NOT EXISTS keyinfo(
+ route INTEGER PRIMARY KEY, preferred INTEGER DEFAULT 0, calls INTEGER DEFAULT 0,
+ successes INTEGER DEFAULT 0, total_tokens INTEGER DEFAULT 0, blocked INTEGER DEFAULT 0)""")
+
+def detect(k):
+    for prefix,p in [('AIza','Gemini'),('AQ.','Gemini'),('gsk_','Groq'),('sk-or-','OpenRouter')]:
+        if k.startswith(prefix):
+            return p
+    return None
+
+def use_attempt(p):
+    sql("""UPDATE budgets SET used=CASE WHEN day=date('now') THEN used+1 ELSE 1 END,
+           day=date('now') WHERE provider=?""",(p,))
+    sql("DELETE FROM traffic WHERE ts<=unixepoch()-60")
+    return sql('INSERT INTO traffic(provider,ts) VALUES(?,unixepoch())',(p,)).lastrowid
+
+async def quick_setup(b):
+    if b.get('confirmed') is not True:
+        raise HTTPException(400,'Konfirmasi paket gratis sebelum tes.')
+    rid=b.get('id')
+    if rid is not None:
+        if type(rid)!=int:
+            raise HTTPException(400)
+        old=sql('SELECT * FROM routes WHERE id=?',(rid,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Rute tidak ada')
+        p,k=old['provider'],vault.decrypt(old['secret']).decode()
+    else:
+        k=str(b.get('secret','')).strip()
+        p=b.get('provider') or detect(k)
+    if p not in ('Gemini','Groq','OpenRouter') or not k.isascii() or not k.isprintable() or len(k)<12 or ' ' in k:
+        raise HTTPException(400,'Key tidak dikenali. Pilih provider atau gunakan pengaturan manual.')
+    if detect(k) and detect(k)!=p:
+        raise HTTPException(400,'Awalan key tidak sesuai dengan provider.')
+    if rid is None:
+        for row in sql('SELECT id,secret FROM routes WHERE provider=?',(p,)):
+            if secrets.compare_digest(vault.decrypt(row['secret']),k.encode()):
+                raise HTTPException(409,f"Sudah ada sebagai #{row['id']}. Gunakan Atur otomatis pada key itu.")
+    if not available(budgets()[p]):
+        raise HTTPException(429,'Provider sedang dijeda atau batas lokal tercapai.')
+    catalog=(await discover(dict(provider=p,secret=k)))['models']
+    if p=='Gemini':
+        options=[m for m in FLASH if m in catalog]
+    elif p=='Groq':
+        options=[m for m in ('llama-3.3-70b-versatile','llama-3.1-8b-instant','openai/gpt-oss-20b') if m in catalog]
+    else:
+        options=sorted((m for m in catalog if m.endswith(':free')),key=lambda m:('coder' not in m,m))
+    if not options:
+        raise HTTPException(422,'Tidak ada model chat yang cocok dalam katalog. Periksa paket dan model secara manual.')
+    tool={'type':'function','function':{'name':'ping','description':'Test connectivity',
+          'parameters':{'type':'object','properties':{}}}}
+    async with httpx.AsyncClient(timeout=35,trust_env=False) as http:
+        for m in options[:3]:
+            if not available(budgets()[p]):
+                raise HTTPException(429,'Batas lokal tercapai.')
+            attempt=use_attempt(p)
+            try:
+                res=await http.post(hosts[p]+'/chat/completions',
+                    headers={'Authorization':'Bearer '+k},
+                    json=dict(model=m,messages=[dict(role='user',content='Call the ping tool once. No text.')],
+                              tools=[tool],tool_choice='auto',max_tokens=1024))
+            except httpx.HTTPError:
+                raise HTTPException(502,'Koneksi gagal. Coba lagi nanti.')
+            if res.status_code==429:
+                cooldown(p,429,res.headers.get('retry-after'))
+                raise HTTPException(429,'Provider membatasi permintaan. Tunggu cooldown dan cek kuota proyek.')
+            if res.status_code in (401,403):
+                raise HTTPException(403,'Kunci ditolak atau tidak punya izin chat.')
+            if res.status_code in (400,404,422):
+                continue
+            if res.status_code!=200:
+                raise HTTPException(502,f'Tes chat gagal (HTTP {res.status_code}).')
+            sql('UPDATE traffic SET tokens=? WHERE rowid=?',(tokens(res.content),attempt))
+            try:
+                msg=res.json()['choices'][0]['message']
+                coding=any(t.get('function',{}).get('name')=='ping' for t in msg.get('tool_calls') or [])
+                if not coding and not msg.get('content'):
+                    continue
+            except (ValueError,IndexError,TypeError,KeyError,AttributeError):
+                continue
+            sql('BEGIN IMMEDIATE')
+            try:
+                if rid is None:
+                    rid=sql('INSERT INTO routes(provider,model,secret) VALUES(?,?,?)',
+                            (p,m,vault.encrypt(k.encode()))).lastrowid
+                elif not sql('UPDATE routes SET model=?,active=1 WHERE id=?',(m,rid)).rowcount:
+                    raise HTTPException(409,'Rute sudah dihapus.')
+                sql("INSERT OR REPLACE INTO members VALUES(?, 'free', ?)",(rid,coding))
+                sql("UPDATE budgets SET rpd=100 WHERE provider=? AND rpd=0",(p,))
+                sql('INSERT OR IGNORE INTO keyinfo(route) VALUES(?)',(rid,))
+                sql('UPDATE keyinfo SET blocked=0 WHERE route=?',(rid,))
+                observe(rid,'Tes',200,res.headers)
+                sql('COMMIT')
+            except Exception:
+                sql('ROLLBACK')
+                raise
+            return dict(id=rid,provider=p,model=m,coding=coding)
+    raise HTTPException(422,'Tidak ada model yang lolos tes. Cek ID, izin chat dan dukungan tools.')
+
+
 def policy():
     return dict(sql('SELECT policy.*,free_only FROM policy JOIN safety USING(id)').fetchone())
 
@@ -121,8 +227,11 @@ def budgets():
         GROUP BY b.provider""")}
 
 def routes_list():
-    return rows("""SELECT id,provider,model,active,coalesce(tier,'off') tier,coalesce(coding,0) coding
-                   FROM routes LEFT JOIN members ON id=route ORDER BY id""")
+    return rows("""SELECT id,provider,model,active,coalesce(tier,'off') tier,coalesce(coding,0) coding,
+            coalesce(preferred,0) preferred,coalesce(calls,0) calls,coalesce(successes,0) successes,
+            coalesce(total_tokens,0) total_tokens,coalesce(blocked,0) blocked
+            FROM routes LEFT JOIN members ON id=members.route LEFT JOIN keyinfo ON id=keyinfo.route
+            ORDER BY preferred DESC,id""")
 
 def configure(b):
     if 'strategy' in b:
@@ -148,7 +257,7 @@ def available(b):
     return not b['wait'] and (not b['rpd'] or b['used']<b['rpd']) and (not b['rpm'] or b['recent']<b['rpm'])
 
 def allowed(x,m,cfg):
-    if not x['active'] or (cfg['free_only'] and x['tier']!='free'):
+    if not x['active'] or x.get('blocked') or (cfg['free_only'] and x['tier']!='free'):
         return False
     if m in ('pool','coding'):
         return (x['tier']=='free' or (x['tier']=='paid' and cfg['paid'])) and (m!='coding' or x['coding'])
@@ -166,6 +275,7 @@ def candidates(model,session):
     if model in ('pool','coding'):
         last=sql('SELECT provider FROM turns WHERE model=?',(model,)).fetchone()
         order=list(dict.fromkeys(x['provider'] for x in choices))
+        order_base=order.copy()
         if last and last[0] in order:
             i=order.index(last[0])+1
             order=order[i:]+order[:i]
@@ -173,11 +283,11 @@ def candidates(model,session):
             p=x['provider']
             b=budget[p]
             if cfg['strategy']=='priority':
-                rank=x['id']
+                rank=order_base.index(p)
             elif cfg['strategy']=='round':
                 rank=order.index(p)
             elif session:
-                rank=digest(session+':'+str(x['id']))
+                rank=digest(session+':'+p)
             else:
                 rank=b['used']/max(1,b['rpd'])
             return x['tier']=='paid',rank
@@ -189,12 +299,9 @@ def reserve(x,model):
     p=x['provider']
     if not current or not allowed(current,model,policy()) or not available(budgets()[p]):
         return None
-    sql("""UPDATE budgets SET used=CASE WHEN day=date('now') THEN used+1 ELSE 1 END,
-           day=date('now') WHERE provider=?""",(p,))
     if model in ('pool','coding'):
         sql('INSERT OR REPLACE INTO turns VALUES(?,?)',(model,p))
-    sql("DELETE FROM traffic WHERE ts<=unixepoch()-60")
-    return sql('INSERT INTO traffic(provider,ts) VALUES(?,unixepoch())',(p,)).lastrowid
+    return use_attempt(p)
 
 def cooldown(p,status,retry):
     delay={402:3600,429:60}.get(status,15)
@@ -242,6 +349,21 @@ async def dashboard(auth=Depends(guard)):
 
 @app.post('/admin/{kind}')
 async def change(kind:str, body:dict, auth=Depends(guard)):
+    if kind=='quick':
+        async with setup_lock:
+            try:
+                return await quick_setup(body)
+            except InvalidToken:
+                raise HTTPException(409,'Periksa MASTER_KEY yang dipakai saat menyimpan kunci lama.')
+    if kind=='primary':
+        rid=body.get('id')
+        row=sql('SELECT provider FROM routes WHERE id=?',(rid,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        sql('UPDATE keyinfo SET preferred=0 WHERE route IN (SELECT id FROM routes WHERE provider=?)',(row[0],))
+        sql('INSERT OR IGNORE INTO keyinfo(route) VALUES(?)',(rid,))
+        sql('UPDATE keyinfo SET preferred=1 WHERE route=?',(rid,))
+        return {'ok':True}
     if kind=='discover':
         return await discover(body)
     if kind=='safety':
@@ -261,10 +383,13 @@ async def change(kind:str, body:dict, auth=Depends(guard)):
     if isinstance(body.get('id'),int):
         if body.get('delete') is True:
             if kind=='routes':
+                sql('DELETE FROM keyinfo WHERE route=?',(body['id'],))
                 sql('DELETE FROM members WHERE route=?',(body['id'],))
                 sql('DELETE FROM checks WHERE route=?',(body['id'],))
             sql(f'DELETE FROM {kind} WHERE id=?',(body['id'],))
         else:
+            if kind=='routes':
+                sql('UPDATE keyinfo SET blocked=0 WHERE route=?',(body['id'],))
             sql(f'UPDATE {kind} SET active=1-active WHERE id=?',(body['id'],))
     elif kind=='routes':
         p,m,k = [str(body.get(x,'')).strip() for x in ('provider','model','secret')]
@@ -287,6 +412,43 @@ async def models(r:Request):
     names=list(dict.fromkeys(['auto']+[x['model'] for x in routes_list() if allowed(x,'auto',cfg)]))
     names += [m for m in ('pool','coding') if any(allowed(x,m,policy()) for x in routes_list())]
     return dict(object='list',data=[dict(id=n,object='model',owned_by='supergate',created=0) for n in names])
+
+# Some OpenAI clients discard Gemini tool metadata before the next request.
+# Cache only the signature, scoped to the application and model, for one hour.
+from collections import OrderedDict
+import copy
+signatures=OrderedDict()
+
+def remember(scope,raw,indices):
+    try:
+        obj=json.loads(raw)
+        for choice in obj.get('choices',[]):
+            msg=choice.get('delta') or choice.get('message') or {}
+            for i,call in enumerate(msg.get('tool_calls') or []):
+                index=(choice.get('index',0),call.get('index',i))
+                if call.get('id'):
+                    indices[index]=call['id']
+                cid=indices.get(index)
+                sig=call.get('extra_content',{}).get('google',{}).get('thought_signature')
+                if isinstance(cid,str) and isinstance(sig,str) and len(sig)<=65536:
+                    signatures[scope,cid]=(time.monotonic(),sig)
+                    if len(signatures)>512:
+                        signatures.popitem(last=False)
+    except (ValueError,TypeError,AttributeError):
+        return
+
+def gemini_body(scope,body):
+    payload=copy.deepcopy(body)
+    for msg in payload['messages']:
+        if not isinstance(msg,dict) or msg.get('role')!='assistant' or not isinstance(msg.get('tool_calls'),list):
+            continue
+        for call in msg['tool_calls']:
+            if not isinstance(call,dict) or not isinstance(call.get('id'),str) or 'extra_content' in call:
+                continue
+            saved=signatures.get((scope,call['id']))
+            if saved and time.monotonic()-saved[0]<3600:
+                call['extra_content']={'google':{'thought_signature':saved[1]}}
+    return payload
 
 def tokens(data):
     try:
@@ -325,20 +487,30 @@ async def chat(r:Request):
         secret=sql('SELECT secret FROM routes WHERE id=?',(route['id'],)).fetchone()[0]
         start=time.monotonic()
         def log(status,n=0):
+            sql('INSERT OR IGNORE INTO keyinfo(route) SELECT id FROM routes WHERE id=?',(route['id'],))
+            sql('UPDATE keyinfo SET calls=calls+1,successes=successes+?,total_tokens=total_tokens+? WHERE route=?',
+                (status==200,n,route['id']))
             sql('UPDATE traffic SET tokens=? WHERE rowid=? AND provider=? AND ts>unixepoch()-60',(n,attempt,p))
             sql('INSERT INTO events(name,provider,status,ms,tokens) VALUES(?,?,?,?,?)',
                 (c['name'],p,status,int((time.monotonic()-start)*1000),n))
         http=httpx.AsyncClient(timeout=90,trust_env=False)
         streaming=False
         try:
+            scope=(c['id'],route['model'])
+            payload=gemini_body(scope,body) if p=='Gemini' else body
             req=http.build_request('POST',hosts[p]+'/chat/completions',
                 headers={'Authorization':'Bearer '+vault.decrypt(secret).decode()},
-                json={**body,'model':route['model']})
+                json={**payload,'model':route['model']})
             res=await http.send(req,stream=True)
             status=res.status_code
             observe(route['id'],'Chat',status,res.headers)
             if status!=200:
                 log(status)
+                if status in (401,403):
+                    sql('UPDATE keyinfo SET blocked=1 WHERE route=?',(route['id'],))
+                    continue
+                if status==404 and model in ('auto','pool','coding'):
+                    continue
                 if status in (402,408,429) or status>=500:
                     cooldown(p,status,res.headers.get('retry-after'))
                     continue
@@ -346,10 +518,13 @@ async def chat(r:Request):
             headers={'X-Supergate-Provider':p}
             if body.get('stream') and 'text/event-stream' in res.headers.get('content-type',''):
                 async def stream():
+                    indices={}
                     n,code=0,499
                     try:
                         async for line in res.aiter_lines():
                             if line.startswith('data:'):
+                                if p=='Gemini' and 'tool_calls' in line:
+                                    remember(scope,line[5:],indices)
                                 n=tokens(line[5:]) or n
                             yield line+'\n'
                         code=200
@@ -364,6 +539,8 @@ async def chat(r:Request):
                 streaming=True
                 return StreamingResponse(stream(),media_type='text/event-stream',headers=headers)
             data=await res.aread()
+            if p=='Gemini':
+                remember(scope,data,{})
             log(200,tokens(data))
             return Response(data,media_type='application/json',headers=headers)
         except httpx.HTTPError:

@@ -1,6 +1,7 @@
 services:
   supergate:
     build: .
+    pull_policy: build
     restart: unless-stopped
     ports:
       - "${BIND_IP:-127.0.0.1}:4010:4010"
