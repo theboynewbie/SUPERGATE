@@ -1,11 +1,23 @@
 import os
-os.environ.update(ADMIN_TOKEN='a'*40, MASTER_KEY='b'*40, DB=':memory:')
+os.environ.update(ADMIN_USERNAME='testadmin',ADMIN_PASSWORD='a'*12, ADMIN_TOKEN='z'*40, MASTER_KEY='b'*40, DB=':memory:')
 from fastapi.testclient import TestClient
 import app, httpx
 from unittest.mock import patch
-c=TestClient(app.app)
+c=TestClient(app.app,base_url='https://testserver')
+c.headers['X-Supergate-Portal']='1'
+creds={'username':'testadmin','password':'a'*12}
+assert c.post('/admin/login',json={**creds,'password':'z'*40}).status_code==401
+assert c.post('/admin/login',json={**creds,'username':'wrong'}).status_code==401
+res=c.post('/admin/login',json=creds)
+assert res.is_success and 'HttpOnly' in res.headers['set-cookie'] and 'Secure' in res.headers['set-cookie']
+assert c.get('/admin').is_success
+assert c.get('/admin',headers={'X-Supergate-Portal':'0'}).status_code==403
+sid=c.cookies[app.COOKIE]
+assert c.post('/admin/logout').is_success
+assert c.get('/admin',headers={'cookie':f'sg_session={sid}'}).status_code==401
+assert c.get('/admin',headers={'Authorization':'Bearer '+app.admin}).status_code==401
 assert c.get('/admin').status_code==401
-c.headers['Authorization']='Bearer '+'a'*40
+assert c.post('/admin/login',json=creds).is_success
 assert c.post('/admin/safety',json=dict(free_only=False)).is_success
 for p in ['Groq','OpenAI']:
     assert c.post('/admin/routes',json=dict(provider=p,model=p,secret='fake')).is_success
@@ -26,14 +38,13 @@ with patch.object(httpx.AsyncClient,'send',mock):
     assert call().headers['x-supergate-provider']=='OpenAI'
     assert '[DONE]' in call(True).text
     assert call().status_code==429
-c.headers['Authorization']='Bearer '+'a'*40
+assert c.post('/admin/login',json=creds).is_success
 assert c.get('/admin').json()['daily'][0]['total']==3
 assert c.post('/admin/clients',json={'id':1}).is_success
 c.headers['Authorization']='Bearer '+key
 assert c.get('/v1/models').status_code==401
 print('OK')
-admin='Bearer '+'a'*40
-c.headers['Authorization']=admin
+c.headers.pop('Authorization',None)
 for i in [1,2]:
     assert c.post('/admin/pool',json=dict(id=i,tier='free' if i==1 else 'paid',coding=True,rpd=3,rpm=0)).is_success
 assert c.get('/admin').json()['budgets']['Groq']['wait']>0
@@ -43,7 +54,7 @@ def ask(model='pool'):
     return c.post('/v1/chat/completions',json=dict(model=model,messages=[dict(role='user',content='Hi')]))
 with patch.object(httpx.AsyncClient,'send',mock):
     assert ask().status_code==429
-    c.headers['Authorization']=admin
+    c.headers.pop('Authorization',None)
     assert c.post('/admin/pool',json=dict(strategy='smart',paid=True)).is_success
     assert ask('coding').status_code==200
     assert ask().status_code==429
@@ -73,7 +84,7 @@ last=app.candidates('pool','')[0]
 assert app.reserve(last,'pool')
 assert app.reserve(last,'pool') is None
 print('Routing OK')
-c.headers['Authorization']=admin
+c.headers.pop('Authorization',None)
 assert c.post('/admin/safety',json=dict(free_only=True)).is_success
 app.sql("UPDATE members SET tier='paid'")
 app.sql("UPDATE budgets SET until_ts=0,used=0,rpm=0")
@@ -84,7 +95,7 @@ assert app.budgets()['Groq']['used']==0
 print('Free only OK')
 
 # Quick setup uses a mocked catalog and a real routing decision for each attempt.
-c.headers['Authorization']=admin
+c.headers.pop('Authorization',None)
 a,b='AIza-test-first','AIza-test-second'
 calls=[]
 limit=False
@@ -115,7 +126,7 @@ with patch.object(httpx.AsyncClient,'send',gemini):
 print('Gemini quick setup OK')
 
 # A and B share a project, C is independent. A 120s cooldown must not hold the client.
-c.headers['Authorization']=admin
+c.headers.pop('Authorization',None)
 app.sql("UPDATE budgets SET until_ts=0 WHERE provider='Gemini'")
 app.sql('UPDATE keyinfo SET blocked=0')
 third='AIza-test-third'
@@ -138,8 +149,15 @@ with patch.object(httpx.AsyncClient,'send',failover):
     assert app.project_wait('Gemini','111111111111')>100
     assert app.project_wait('Gemini','')>100
     assert ask('auto').status_code==200 and calls==[a,third,third]
-    c.headers['Authorization']=admin
+    c.headers.pop('Authorization',None)
     assert c.post('/admin/project',json=dict(id=3,project='333333333333')).status_code==409
     app.sql('UPDATE gemini_wait SET until_ts=0')
     assert ask('pool').status_code==200 and calls[-2:]==[a,third]
 print('Project failover OK')
+
+app.sessions.clear()
+assert c.get('/admin').status_code==401
+for i in range(10):
+    assert c.post('/admin/login',json={**creds,'password':'bad'}).status_code==401
+assert c.post('/admin/login',json=creds).status_code==429
+print('Login, logout, session and throttling OK')

@@ -5,10 +5,11 @@ from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import FileResponse, StreamingResponse, Response
 from cryptography.fernet import Fernet
 
-admin = os.environ['ADMIN_TOKEN']
+username = os.environ.get('ADMIN_USERNAME','muis24').strip()
+admin = os.environ.pop('ADMIN_PASSWORD','') or os.environ.get('ADMIN_TOKEN','')
 master = os.environ['MASTER_KEY']
-if min(len(admin),len(master)) < 32 or admin == master:
-    raise RuntimeError('Gunakan dua rahasia berbeda, minimal 32 karakter')
+if not username or len(admin)<12 or len(master)<32 or admin == master:
+    raise RuntimeError('Isi username, password minimal 12 karakter dan MASTER_KEY terpisah minimal 32 karakter')
 vault = Fernet(base64.urlsafe_b64encode(hashlib.sha256(master.encode()).digest()))
 db = sqlite3.connect(os.getenv('DB','data.db'), isolation_level=None,check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -364,9 +365,67 @@ def bearer(r):
     value = r.headers.get('authorization','')
     return value[7:] if value.startswith('Bearer ') else ''
 
+from collections import deque
+sessions = {}
+failures = deque()
+SESSION_TTL = 8 * 3600
+COOKIE = 'sg_session'
+
+def portal_request(r):
+    if r.headers.get('x-supergate-portal') != '1':
+        raise HTTPException(403,'Permintaan portal tidak valid')
+
 def guard(r:Request):
-    if not secrets.compare_digest(bearer(r).encode(),admin.encode()):
-        raise HTTPException(401,'Token admin salah')
+    portal_request(r)
+    sid = r.cookies.get(COOKIE,'')
+    if sessions.get(sid,0) <= time.monotonic():
+        sessions.pop(sid,None)
+        raise HTTPException(401,'Silakan masuk kembali.')
+
+@app.post('/admin/login')
+async def login(r:Request, response:Response):
+    portal_request(r)
+    raw=bytearray()
+    async for chunk in r.stream():
+        raw.extend(chunk)
+        if len(raw)>8192:
+            raise HTTPException(413)
+    try:
+        body=json.loads(raw)
+        user,pwd=body['username'],body['password']
+        if not isinstance(user,str) or not isinstance(pwd,str):
+            raise ValueError
+        valid=secrets.compare_digest(user.encode(),username.encode()) & secrets.compare_digest(pwd.encode(),admin.encode())
+    except (ValueError,TypeError,KeyError,RecursionError):
+        raise HTTPException(400,'Format login tidak valid')
+    now=time.monotonic()
+    while failures and failures[0]<=now-60:
+        failures.popleft()
+    if len(failures)>=10:
+        raise HTTPException(429,'Terlalu banyak percobaan. Tunggu satu menit.',headers={'Retry-After':'60'})
+    if not valid:
+        failures.append(now)
+        raise HTTPException(401,'Username atau password salah.')
+    failures.clear()
+    sessions.pop(r.cookies.get(COOKIE,''),None)
+    for sid in list(sessions):
+        if sessions[sid]<=now:
+            sessions.pop(sid)
+    if len(sessions)>=32:
+        sessions.pop(next(iter(sessions)))
+    sid=secrets.token_urlsafe(32)
+    sessions[sid]=now+SESSION_TTL
+    secure=r.url.scheme=='https' or r.url.hostname not in ('localhost','127.0.0.1','::1')
+    response.set_cookie(COOKIE,sid,path='/admin',max_age=SESSION_TTL,secure=secure,httponly=True,samesite='strict')
+    response.headers['Cache-Control']='no-store'
+    return {'ok':True}
+
+@app.post('/admin/logout')
+async def logout(r:Request,response:Response):
+    portal_request(r)
+    sessions.pop(r.cookies.get(COOKIE,''),None)
+    response.delete_cookie(COOKIE,path='/admin',httponly=True,samesite='strict')
+    return {'ok':True}
 
 def digest(key):
     return hashlib.sha256(key.encode()).hexdigest()

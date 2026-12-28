@@ -1,6 +1,14 @@
-# Supergate 3.1
+# Supergate 3.2
 
 Gateway AI self-hosted untuk OpenCode dengan dashboard Bahasa Indonesia, kuota gabungan, failover dan streaming.
+
+## Portal admin
+
+Di Portainer → Stacks → supergate → Edit stack settings → Environment variables, isi `ADMIN_USERNAME` dan `ADMIN_PASSWORD` (minimal 12 karakter, berbeda dari MASTER_KEY). Gunakan password unik dari pengelola kata sandi. Simpan nilai ini hanya di Portainer. Administrator Docker atau Portainer dapat melihat variabel container.
+
+Saat upgrade dari versi token, pertahankan MASTER_KEY dan volume yang sama. Bila ADMIN_PASSWORD kosong, ADMIN_TOKEN lama menjadi password sementara. Setelah mengisi ADMIN_PASSWORD, hapus ADMIN_TOKEN dari pengaturan dan redeploy. Username default mengikuti docker-compose.yml. Login langsung dengan Bearer token admin tidak berlaku lagi. Kunci sg_ untuk API dan OpenCode tetap berfungsi.
+
+Akses portal melalui HTTPS atau localhost via SSH tunnel. Cookie sesi HttpOnly berlaku 8 jam. Logout dan restart container membatalkan sesi. Sepuluh percobaan gagal dalam satu menit menunda login hingga batas percobaan kembali tersedia. Untuk reset password, ubah ADMIN_PASSWORD di Portainer dan redeploy.
 
 ## Failover Gemini per proyek
 
@@ -12,7 +20,7 @@ Batas harian dan RPM lokal di Kuota pool tetap berlaku untuk seluruh Gemini. Men
 
 ## Tambah cepat
 
-Untuk upgrade dari v2.1 atau v3.0, cadangkan volume data saat stack berhenti, pertahankan ADMIN_TOKEN, MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.1 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
+Untuk upgrade dari v2.1, v3.0 atau v3.1, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.2 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
 
 1. Gunakan proyek Gemini Developer API yang sudah dipastikan berada di Free Tier melalui [AI Studio](https://aistudio.google.com/api-keys). Jangan kirim key ke chat atau masukkan ke Git.
 2. Buka Provider → Tambah cepat. Tempel satu atau beberapa API key, satu per baris. Alternatif untuk Gemini lama, pilih Atur otomatis pada kartu kuncinya. Periksa paket gratis dan konfirmasikan, lalu klik Tes & simpan.
@@ -34,7 +42,7 @@ Pilih **Stacks → Add stack → Repository**. Untuk stack yang sudah ada, pilih
 | Repository reference | `refs/heads/main` |
 | Compose path | `docker-compose.yml` |
 
-Tambahkan variabel **ADMIN_TOKEN** dan **MASTER_KEY**. Untuk instalasi baru, jalankan `openssl rand -hex 32` dua kali dan gunakan hasil yang berbeda. Saat memperbarui, pertahankan kunci dan volume lama.
+Isi **ADMIN_USERNAME**, **ADMIN_PASSWORD** dan **MASTER_KEY**. Untuk instalasi baru buat MASTER_KEY dengan `openssl rand -hex 32`. Simpan kunci ini untuk pemulihan database.
 
 Pilih **Deploy the stack** atau **Pull and redeploy**. Compose membangun image dari Dockerfile di repo. Server memerlukan akses ke Docker Hub dan PyPI. Jika Portainer tidak mendukung build dari Git, gunakan cara manual di bawah.
 
@@ -46,18 +54,18 @@ Jalankan di server Docker yang dikelola Portainer.
 ```bash
 git clone https://github.com/theboynewbie/SUPERGATE.git
 cd SUPERGATE
-docker build -t supergate:3.1 .
+docker build -t supergate:3.2 .
 ```
 
 Lanjutkan ke langkah 3 dengan file portainer.yml dari repo ini. Langkah 1 dan 2 adalah alternatif jika kamu memakai paket ZIP terpisah.
 
 ## Portainer Docker Standalone
 
-1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.1. Unggah supergate-v31-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v31-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.12-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
-2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.1 .
+1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.2. Unggah supergate-v32-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v32-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.22-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
+2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.2 .
 3. Di environment yang sama pilih Stacks → Add stack → Upload. Nama supergate. Unggah portainer.yml. Matikan opsi menarik image terbaru jika ada.
-4. Tambahkan ADMIN_TOKEN dan MASTER_KEY di Environment variables. Jalankan openssl rand -hex 32 dua kali untuk memperoleh dua nilai berbeda. Simpan aman, termasuk saat backup. Admin Portainer bisa melihat variabel ini. MASTER_KEY harus tetap sama agar kunci provider bisa didekripsi. ADMIN_TOKEN bisa diganti dengan redeploy.
-5. Klik Deploy the stack. Tunggu status healthy. Dari laptop jalankan ssh -N -L 4010:127.0.0.1:4010 user@IP_SERVER dan biarkan aktif. Buka http://127.0.0.1:4010 dan gunakan ADMIN_TOKEN. Untuk akses jaringan privat, BIND_IP dapat diisi IP VPN server. Pakai HTTPS untuk akses di luar tunnel. Hindari akses publik langsung. Untuk reverse proxy pada host, teruskan ke 127.0.0.1:4010 dan matikan buffering SSE.
+4. Isi ADMIN_USERNAME, ADMIN_PASSWORD dan MASTER_KEY seperti pada bagian Portal admin.
+5. Klik Deploy the stack. Tunggu status healthy. Dari laptop jalankan ssh -N -L 4010:127.0.0.1:4010 user@IP_SERVER dan biarkan aktif. Buka http://127.0.0.1:4010 dan masuk dengan username serta password. Untuk akses jaringan privat, BIND_IP dapat diisi IP VPN server. Pakai HTTPS untuk akses di luar tunnel. Hindari akses publik langsung. Untuk reverse proxy pada host, teruskan ke 127.0.0.1:4010 dan matikan buffering SSE.
 6. Di Provider pilih Tambah manual, isi kunci dan klik Cek koneksi & ambil model. Pilih ID model chat atau isi manual. Simpan. Di Kuota pool → Atur isi batas dan beri label Gratis hanya jika tarif sudah diperiksa. Untuk OpenCode centang dukungan coding jika tersedia. Buat kunci aplikasi dan salin sekali. Isi Base URL klien dengan http://127.0.0.1:4010/v1 dan gunakan kunci sg_... sebagai API key.
 
 ## Contoh Bash
@@ -77,7 +85,7 @@ unset KEY
 - Untuk tes simulasi, instal requirements.txt di Python 3.12 dan jalankan python test.py. Tes memakai SQLite dalam memori.
 
 ## Hanya jika memindahkan data ke stack dengan nama berbeda
-Hentikan stack lama dan cadangkan volume datanya. Pertahankan MASTER_KEY dan ADMIN_TOKEN. Untuk menggunakan volume lama pada stack baru, ganti bagian volumes paling bawah dengan konfigurasi berikut dan sesuaikan nama volume dengan yang tampil di Portainer.
+Hentikan stack lama dan cadangkan volume datanya. Pertahankan MASTER_KEY dan kredensial admin. Untuk menggunakan volume lama pada stack baru, ganti bagian volumes paling bawah dengan konfigurasi berikut dan sesuaikan nama volume dengan yang tampil di Portainer.
 
 ```yaml
 volumes:
@@ -89,7 +97,7 @@ volumes:
 Isi variabel DB_FILE dengan nama file .db lama di volume tersebut, tanpa /data/. Jangan jalankan kedua stack bersamaan. Kunci aplikasi lama tetap bisa digunakan dengan database yang sama. Kunci baru berawalan sg_. Jika aplikasi membaca header provider, gunakan X-Supergate-Provider.
 
 ## Upgrade dari Supergate 1.0 atau 2.0
-Build image supergate:3.1. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.1 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
+Build image supergate:3.2. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.2 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
 
 ## Memakai pool di OpenCode
 1. Di Provider tambahkan rute. Di Kuota pool → Atur pilih status tarif sesuai akun, isi batas percobaan harian dan RPM. Centang coding hanya untuk model yang sudah diuji dengan tool calling. Rute manual awalnya di luar pool.

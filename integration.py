@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx, uvicorn
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
-os.environ.update(DB=':memory:',ADMIN_TOKEN=secrets.token_hex(32),MASTER_KEY=secrets.token_hex(32))
+os.environ.update(DB=':memory:',ADMIN_USERNAME="testadmin", ADMIN_PASSWORD=secrets.token_hex(32),MASTER_KEY=secrets.token_hex(32))
 import app
 mock=FastAPI()
 app.hosts['Gemini']='http://127.0.0.1:14011'
@@ -49,7 +49,8 @@ for a,port in [(app.app,4010),(mock,14011)]:
         if server.started: break
         time.sleep(.05)
     assert server.started
-c=httpx.Client(base_url='http://127.0.0.1:4010',headers={'Authorization':'Bearer '+app.admin},trust_env=False)
+c=httpx.Client(base_url='http://127.0.0.1:4010',headers={'X-Supergate-Portal':'1'},trust_env=False)
+assert c.post('/admin/login',json=dict(username=app.username,password=app.admin)).is_success
 if '--ui' in sys.argv:
     exec(Path('browser_test.py').read_text())
     sys.exit()

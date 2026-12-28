@@ -1,13 +1,14 @@
 services:
   supergate:
-    image: supergate:3.1
+    image: supergate:3.2
     pull_policy: never
     restart: unless-stopped
     ports:
       - "${BIND_IP:-127.0.0.1}:4010:4010"
     environment:
       DB: /data/${DB_FILE:-supergate.db}
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?Isi ADMIN_TOKEN}
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-muis24}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-${ADMIN_TOKEN:-}}"
       MASTER_KEY: ${MASTER_KEY:?Isi MASTER_KEY}
     volumes:
       - data:/data
