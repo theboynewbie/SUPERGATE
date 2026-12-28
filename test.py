@@ -233,6 +233,50 @@ with patch.object(httpx.AsyncClient,'send',catalog_mock):
     assert not app.routes_list(3)[0]['coding']
 print('Dynamic model discovery and selection OK')
 
+# Gemini setup retries only transient 503s, never exceeding three chat probes.
+setup_snapshot=app.db.serialize()
+probe_models=['gemini-first','gemini-second']
+probes=[]
+waits=[]
+async def fake_wait(delay):
+    waits.append(delay)
+async def busy(self,request,**kw):
+    if request.method=='GET':
+        return httpx.Response(200,json={'data':[{'id':'models/'+m} for m in probe_models]})
+    model=app.json.loads(request.content)['model']
+    probes.append(model)
+    if model=='gemini-second':
+        return httpx.Response(200,json={'choices':[{'message':{'content':'OK'}}]})
+    return httpx.Response(503,headers=retry_headers,json={'error':{'message':'private upstream detail'}})
+retry_headers={}
+with patch.object(httpx.AsyncClient,'send',busy),patch.object(app.asyncio,'sleep',fake_wait):
+    def add_busy():
+        return c.post('/admin/quick',json=dict(secret='AIza-simulated-busy',confirmed=True))
+    before=app.budgets()['Gemini']['used']
+    result=add_busy()
+    assert result.is_success and result.json()['model']=='gemini-second'
+    assert probes==probe_models and waits==[1]
+    assert app.budgets()['Gemini']['used']==before+2
+    app.db.deserialize(setup_snapshot)
+    probes.clear()
+    waits.clear()
+    previous=app.routes_list(3)[0]['model']
+    assert choose('gemini-first').status_code==503
+    assert probes==['gemini-first'] and not waits and app.routes_list(3)[0]['model']==previous
+    probe_models.pop()
+    probes.clear()
+    count=len(app.routes_list())
+    failed=add_busy()
+    assert failed.status_code==503 and 'belum disimpan' in failed.text and 'private' not in failed.text
+    assert len(app.routes_list())==count and probes==probe_models*3 and waits==[1,2]
+    retry_headers={'Retry-After':'75'}
+    probes.clear()
+    waits.clear()
+    assert '75 detik' in add_busy().text and probes==probe_models and not waits
+app.db.deserialize(setup_snapshot)
+del setup_snapshot
+print('Gemini setup fallback, backoff, retry cap and manual selection OK')
+
 # Simulate Helium timing out at distinct phases. No second prompt and no model change.
 previous=app.routes_list(3)[0]['model']
 phase='connect'

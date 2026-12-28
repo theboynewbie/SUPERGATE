@@ -294,7 +294,12 @@ async def _quick_setup(b,http,progress):
           'parameters':{'type':'object','properties':{}}}}
     chat_only=p in pk.EXTRA if selected is None else b.get('chat_only') is True
     base,headers=pk.connection(p,hosts[p],k)
-    for m in options[:3]:
+    pending=deque(options[:3])
+    unavailable=None
+    for index in range(3):
+        if not pending:
+            break
+        m=pending.popleft()
         if not available(route_budget(budgets()[p],project)) or project_wait(p,project):
             raise HTTPException(429,'Batas lokal tercapai.')
         if tier=='paid' and policy()['free_only']:
@@ -340,6 +345,21 @@ async def _quick_setup(b,http,progress):
             observe(rid,'Tes',res.status_code,res.headers)
         if p=='CoArena' and res.status_code in (200,401,403):
             pk.check_coarena(res)
+        if p=='Gemini' and res.status_code==503:
+            delay=max(2**index,retry_seconds(res.headers.get('retry-after'),0))
+            state='Model lama tetap tersimpan.' if rid else 'Kunci belum disimpan.'
+            unavailable=HTTPException(503,
+                f'Gemini · {m} sementara tidak tersedia (HTTP 503). {state} '
+                f'Coba lagi dalam {delay} detik atau pilih model lain.')
+            # A manually selected model is a single, explicit test. Do not
+            # hold the shared setup queue for long provider retry windows.
+            if selected is not None or index==2 or delay>10:
+                raise unavailable
+            if not pending:
+                pending.append(m)
+            progress['phase']=f'Gemini HTTP 503 · menunggu {delay} dtk sebelum mencoba {pending[0]}'
+            await asyncio.sleep(delay)
+            continue
         if res.content.lstrip().startswith(b'<'):
             raise HTTPException(502,f'{p} mengembalikan HTML saat tes model (HTTP {res.status_code}). Periksa koneksi keluar server.')
         if res.status_code==429:
@@ -384,6 +404,8 @@ async def _quick_setup(b,http,progress):
             sql('ROLLBACK')
             raise
         return dict(id=rid,provider=p,model=m,coding=coding,protocol=protocol)
+    if unavailable:
+        raise unavailable
     raise HTTPException(422,'Tidak ada model yang lolos tes. Cek ID, izin chat dan dukungan tools.')
 
 
@@ -533,13 +555,16 @@ def reserve(x,model):
         sql('INSERT OR REPLACE INTO turns VALUES(?,?)',(model,p))
     return use_attempt(p,current["project"],current["id"])
 
-def cooldown(p,status,retry,project="",rid=None):
-    delay={402:3600,429:60}.get(status,15)
+def retry_seconds(retry,delay):
     if retry:
         try:
             delay=int(retry) if retry.isdecimal() else int(parsedate_to_datetime(retry).timestamp()-time.time())+1
         except (ValueError,TypeError,OverflowError):
             pass
+    return delay
+
+def cooldown(p,status,retry,project="",rid=None):
+    delay=retry_seconds(retry,{402:3600,429:60}.get(status,15))
     if p=='Gemini' and rid is not None and (status>=500 or status==408):
         sql('UPDATE route_turn SET until_ts=max(until_ts,unixepoch()+?) WHERE route=?',
             (max(1,min(31536000,delay)),rid))
