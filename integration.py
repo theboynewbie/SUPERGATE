@@ -2,7 +2,7 @@
 import os, secrets, time, threading, tempfile, subprocess, json, sys
 from pathlib import Path
 import httpx, uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 os.environ.update(DB=':memory:',ADMIN_USERNAME="testadmin", ADMIN_PASSWORD=secrets.token_hex(32),MASTER_KEY=secrets.token_hex(32))
 import app
@@ -13,15 +13,29 @@ seen=[]
 async def models():
     return {'data':[{'id':'embedding'}, {'id':'models/test-new-chat'}, {'id':'models/gemini-helium','displayName':'Test Helium'}]}
 
+@mock.post('/models/gemini-helium:streamGenerateContent')
+async def native_reply(request:Request,body:dict):
+    import asyncio
+    assert request.query_params.get('alt')=='sse'
+    assert request.headers['x-goog-api-key']=='AIza-local-test-222'
+    assert 'authorization' not in request.headers
+    assert body['generationConfig']['thinkingConfig']['thinkingLevel']=='MINIMAL'
+    text=body['contents'][0]['parts'][0]['text']
+    seen.append((['native'],False))
+    async def events():
+        if text=='Reply OK.':
+            await asyncio.sleep(3.5)
+        for part in [{'thought':True,'text':'internal'}, {'text':'O'}, {'text':'K'}]:
+            yield 'data: '+json.dumps({'candidates':[{'content':{'parts':[part]}}]})+'\n\n'
+        yield 'data: '+json.dumps({'candidates':[{'finishReason':'STOP'}],
+                                    'usageMetadata':{'totalTokenCount':17}})+'\n\n'
+    return StreamingResponse(events(),media_type='text/event-stream')
+
 @mock.post('/chat/completions')
 async def reply(body:dict):
     tools=[t['function']['name'] for t in body.get('tools',[])]
     result=any(m['role']=='tool' and 'SUPERGATE_SAMPLE' in str(m) for m in body['messages'])
     assert body['model'] in ('test-new-chat','gemini-helium')
-    if body['model']=='gemini-helium' and body['messages'][0]['content']=='Reply OK.':
-        assert body['reasoning_effort']=='minimal' and not tools
-        import asyncio
-        await asyncio.sleep(1)
     if tools==['ping']:
         return dict(choices=[dict(message=dict(tool_calls=[dict(function=dict(name='ping'))]))])
     if result:

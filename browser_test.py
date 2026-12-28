@@ -35,6 +35,7 @@ with sync_playwright() as pw:
  pg.wait_for_selector('#count:text("1 dari 3")')
  assert pg.input_value('#catalog')=='gemini-helium'
  pg.check('#chatOnly')
+ assert 'Gemini native' in pg.inner_text('#choice')
  pg.check('#confirmModel')
  pg.mouse.move(0,0)
  pg.screenshot(path='preview.png')
@@ -44,14 +45,19 @@ with sync_playwright() as pw:
  assert 'HTML' in pg.inner_text('#modelResult') and 'DOCTYPE' not in pg.inner_text('#modelResult')
  pg.route('**/admin/model-tests/*',lambda r:r.fulfill(status=502,content_type='text/html',body='<!DOCTYPE html>proxy'),times=1)
  pg.click('text=Tes & gunakan')
+ pg.wait_for_selector('#modelResult:has-text("Membaca jawaban Gemini native")',timeout=6500)
+ assert 'dtk' in pg.inner_text('#modelResult')
  pg.wait_for_selector('.entry:has-text("gemini-helium")',timeout=9000)
  assert len(seen)==1
  key=c.post('/admin/clients',json=dict(name='demo',quota=50)).json()['key']
  pg.click('nav >> text=Playground')
  pg.fill('[name=key]',key)
+ pg.select_option('#play select','gemini-helium')
  pg.fill('textarea','Balas OK')
  pg.click('#play button')
  pg.wait_for_selector('#answer:text("OK")')
+ assert pg.inner_text('#answer')=='OK' and '17 token' in pg.inner_text('#info')
+ assert seen==[(['native'],False),(['native'],False)]
  pg.click('nav >> text=Provider')
  pg.wait_for_selector('text=Chat')
  pg.mouse.move(0,0)

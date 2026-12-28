@@ -2,8 +2,8 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && mkdir /data && chown 10001:10001 /data && touch /data/.init
-COPY app.py index.html ./
-RUN chmod 644 app.py index.html
+COPY app.py gemini_text.py index.html ./
+RUN chmod 644 app.py gemini_text.py index.html
 USER 10001:10001
 ENV DB=/data/supergate.db PYTHONDONTWRITEBYTECODE=1
 EXPOSE 4010

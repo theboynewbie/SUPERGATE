@@ -1,5 +1,7 @@
 import os, sqlite3, secrets, hashlib, base64, time, json
 from pathlib import Path
+from contextlib import nullcontext
+from gemini_text import supports_native, native_text
 import httpx
 from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import FileResponse, StreamingResponse, Response
@@ -66,7 +68,7 @@ def observe(route,source,status,headers=None):
     sql('INSERT OR REPLACE INTO checks VALUES(?,?,?,CURRENT_TIMESTAMP,?)',
         (route,source,status,json.dumps(limits)))
 
-async def discover(body):
+async def discover(body, client=None):
     rid=body.get('id')
     if isinstance(rid,int):
         row=sql('SELECT * FROM routes WHERE id=?',(rid,)).fetchone()
@@ -78,11 +80,12 @@ async def discover(body):
         p,k=str(body.get('provider','')),str(body.get('secret','')).strip()
         if p not in hosts or not k or not k.isascii() or not k.isprintable():
             raise HTTPException(400,'Isi kunci provider')
+    started=time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=12,trust_env=False) as http:
+        async with (nullcontext(client) if client else httpx.AsyncClient(timeout=12,trust_env=False)) as http:
             headers={'Authorization':'Bearer '+k}
             if p=='OpenRouter':
-                check=await http.get(hosts[p]+'/key',headers=headers)
+                check=await http.get(hosts[p]+'/key',headers=headers,timeout=12)
                 if check.status_code!=200:
                     if rid:
                         observe(rid,'Model',check.status_code,check.headers)
@@ -94,7 +97,7 @@ async def discover(body):
             catalog={}
             seen=set()
             for _ in range(50):
-                res=await http.get(url,params=params,headers={'x-goog-api-key':k} if native else headers)
+                res=await http.get(url,params=params,timeout=12,headers={'x-goog-api-key':k} if native else headers)
                 if native and not seen and res.status_code in (400,404,405):
                     native=False
                     url=hosts[p]+'/models'
@@ -132,6 +135,11 @@ async def discover(body):
                 raise ValueError
         if not catalog:
             raise ValueError
+    except httpx.TimeoutException as exc:
+        if rid:
+            observe(rid,'Model',504)
+        stage='koneksi' if isinstance(exc,httpx.ConnectTimeout) else 'respons'
+        raise HTTPException(504,f'Katalog {p} · {time.monotonic()-started:.1f} dtk. Batas waktu {stage} terlewati. Tes chat belum dimulai.')
     except (httpx.HTTPError,AttributeError,ValueError,TypeError):
         if rid:
             observe(rid,'Model',502)
@@ -193,7 +201,14 @@ def use_attempt(p):
     sql("DELETE FROM traffic WHERE ts<=unixepoch()-60")
     return sql('INSERT INTO traffic(provider,ts) VALUES(?,unixepoch())',(p,)).lastrowid
 
-async def quick_setup(b):
+async def quick_setup(b,progress=None):
+    if progress is None:
+        progress={}
+    progress['phase']='Memeriksa katalog provider'
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90,connect=10,write=15,pool=10),trust_env=False) as http:
+        return await _quick_setup(b,http,progress)
+
+async def _quick_setup(b,http,progress):
     selected=b.get('model')
     tier=b.get('tier','free')
     if selected is not None and (not isinstance(selected,str) or not 0<len(selected)<=150 or type(b.get('id'))!=int):
@@ -224,7 +239,7 @@ async def quick_setup(b):
                 raise HTTPException(409,f"Sudah ada sebagai #{row['id']}. Gunakan Atur otomatis pada key itu.")
     if not available(budgets()[p]) or project_wait(p,project):
         raise HTTPException(429,'Provider sedang dijeda atau batas lokal tercapai.')
-    result=await discover(dict(provider=p,secret=k))
+    result=await discover(dict(provider=p,secret=k),client=http)
     if selected is not None:
         item=next((x for x in result['catalog'] if x['id']==selected),None)
         if not item or item['chat'] is False:
@@ -249,70 +264,95 @@ async def quick_setup(b):
     tool={'type':'function','function':{'name':'ping','description':'Test connectivity',
           'parameters':{'type':'object','properties':{}}}}
     chat_only=selected is not None and b.get('chat_only') is True
-    async with httpx.AsyncClient(timeout=httpx.Timeout(65,connect=10),trust_env=False) as http:
-        for m in options[:3]:
-            if not available(budgets()[p]) or project_wait(p,project):
-                raise HTTPException(429,'Batas lokal tercapai.')
-            if tier=='paid' and policy()['free_only']:
-                raise HTTPException(403,'Mode gratis aktif.')
-            attempt=use_attempt(p)
-            prompt='Reply OK.' if chat_only else 'Call the ping tool once. No text.'
-            payload=dict(model=m,messages=[dict(role='user',content=prompt)],max_tokens=1024)
-            if p=='Gemini' and m=='gemini-helium':
-                payload['reasoning_effort']='minimal'
-            if not chat_only:
-                payload.update(tools=[tool],tool_choice='auto')
-            try:
-                res=await http.post(hosts[p]+'/chat/completions',
-                    headers={'Authorization':'Bearer '+k},json=payload)
-            except httpx.TimeoutException:
-                raise HTTPException(504,f'Tes {p} melewati batas waktu koneksi atau respons.')
-            except httpx.HTTPError:
-                raise HTTPException(502,f'Koneksi ke {p} gagal. Coba lagi nanti.')
-            if res.content.lstrip().startswith(b'<'):
-                raise HTTPException(502,f'{p} mengembalikan HTML saat tes model (HTTP {res.status_code}). Periksa koneksi keluar server.')
-            if res.status_code==429:
-                cooldown(p,429,res.headers.get('retry-after'),project)
-                raise HTTPException(429,'Provider membatasi permintaan. Tunggu cooldown dan cek kuota proyek.')
-            if res.status_code in (401,403):
-                raise HTTPException(403,'Kunci ditolak atau tidak punya izin chat.')
-            if res.status_code in (400,404,422):
+    for m in options[:3]:
+        if not available(budgets()[p]) or project_wait(p,project):
+            raise HTTPException(429,'Batas lokal tercapai.')
+        if tier=='paid' and policy()['free_only']:
+            raise HTTPException(403,'Mode gratis aktif.')
+        attempt=use_attempt(p)
+        prompt='Reply OK.' if chat_only else 'Call the ping tool once. No text.'
+        payload=dict(model=m,messages=[dict(role='user',content=prompt)],max_tokens=1024)
+        if p=='Gemini' and m=='gemini-helium':
+            payload['reasoning_effort']='minimal'
+        if not chat_only:
+            payload.update(tools=[tool],tool_choice='auto')
+        native=chat_only and supports_native(p,m,{'messages':payload['messages']})
+        protocol='Gemini native' if native else p+' / chat completions'
+        progress['phase']='Menunggu respons '+protocol
+        started=time.monotonic()
+        try:
+            if native:
+                res=await native_text(http,hosts[p],k,m,payload['messages'],probe=True,progress=progress)
+            else:
+                async with http.stream('POST',hosts[p]+'/chat/completions',
+                        headers={'Authorization':'Bearer '+k},json=payload) as res:
+                    progress['phase']='Membaca jawaban '+protocol
+                    await res.aread()
+        except httpx.TimeoutException as exc:
+            elapsed=time.monotonic()-started
+            if isinstance(exc,httpx.ConnectTimeout):
+                detail='Koneksi ke server provider belum terbentuk. Periksa DNS dan HTTPS keluar dari container.'
+            elif isinstance(exc,httpx.WriteTimeout):
+                detail='Pengiriman permintaan ke provider terhenti.'
+            elif isinstance(exc,httpx.PoolTimeout):
+                detail='Tidak mendapat koneksi dari pool HTTP.'
+            elif progress['phase'].startswith('Membaca'):
+                detail='Koneksi berhasil, tetapi aliran respons terhenti.'
+            else:
+                detail='Permintaan terkirim, tetapi header respons belum diterima.'
+            if rid:
+                observe(rid,'Tes',504)
+            raise HTTPException(504,f'{protocol} · {m} · {elapsed:.1f} dtk. {detail} Model lama tidak diubah.')
+        except httpx.HTTPError as exc:
+            if rid:
+                observe(rid,'Tes',502)
+            raise HTTPException(502,f'Koneksi {protocol} bermasalah ({type(exc).__name__}).')
+        if rid and res.status_code!=200:
+            observe(rid,'Tes',res.status_code,res.headers)
+        if res.content.lstrip().startswith(b'<'):
+            raise HTTPException(502,f'{p} mengembalikan HTML saat tes model (HTTP {res.status_code}). Periksa koneksi keluar server.')
+        if res.status_code==429:
+            cooldown(p,429,res.headers.get('retry-after'),project)
+            raise HTTPException(429,'Provider membatasi permintaan. Tunggu cooldown dan cek kuota proyek.')
+        if res.status_code in (401,403):
+            raise HTTPException(403,'Kunci ditolak atau tidak punya izin chat.')
+        if res.status_code in (400,404,422):
+            if selected is not None:
+                raise HTTPException(422,f'Tes model ditolak (HTTP {res.status_code}). Rute lama tetap tersimpan.')
+            continue
+        if res.status_code!=200:
+            raise HTTPException(502,f'Tes chat gagal (HTTP {res.status_code}).')
+        sql('UPDATE traffic SET tokens=? WHERE rowid=?',(tokens(res.content),attempt))
+        try:
+            msg=res.json()['choices'][0]['message']
+            coding=not chat_only and any(t.get('function',{}).get('name')=='ping' for t in msg.get('tool_calls') or [])
+            if not coding and not msg.get('content'):
                 if selected is not None:
-                    raise HTTPException(422,f'Tes model ditolak (HTTP {res.status_code}). Rute lama tetap tersimpan.')
+                    if res.json()['choices'][0].get('finish_reason')=='length':
+                        raise HTTPException(422,'Respons tes mencapai batas token sebelum jawaban selesai.')
+                    raise HTTPException(422,'Provider tidak memberi jawaban teks atau panggilan tool pada tes ini.')
                 continue
-            if res.status_code!=200:
-                raise HTTPException(502,f'Tes chat gagal (HTTP {res.status_code}).')
-            sql('UPDATE traffic SET tokens=? WHERE rowid=?',(tokens(res.content),attempt))
-            try:
-                msg=res.json()['choices'][0]['message']
-                coding=not chat_only and any(t.get('function',{}).get('name')=='ping' for t in msg.get('tool_calls') or [])
-                if not coding and not msg.get('content'):
-                    if selected is not None:
-                        if res.json()['choices'][0].get('finish_reason')=='length':
-                            raise HTTPException(422,'Respons tes mencapai batas token sebelum jawaban selesai.')
-                        raise HTTPException(422,'Provider tidak memberi jawaban teks atau panggilan tool pada tes ini.')
-                    continue
-            except (ValueError,IndexError,TypeError,KeyError,AttributeError):
-                continue
-            sql('BEGIN IMMEDIATE')
-            try:
-                if rid is None:
-                    rid=sql('INSERT INTO routes(provider,model,secret) VALUES(?,?,?)',
-                            (p,m,vault.encrypt(k.encode()))).lastrowid
-                elif not sql('UPDATE routes SET model=?,active=1 WHERE id=?',(m,rid)).rowcount:
-                    raise HTTPException(409,'Rute sudah dihapus.')
-                sql("INSERT OR REPLACE INTO members VALUES(?,?,?)",(rid,tier,coding))
-                sql("UPDATE budgets SET rpd=100 WHERE provider=? AND rpd=0",(p,))
-                sql('INSERT OR IGNORE INTO keyinfo(route) VALUES(?)',(rid,))
-                sql('UPDATE keyinfo SET blocked=0 WHERE route=?',(rid,))
-                if p=='Gemini':
-                    assign_project(rid,project)
-                observe(rid,'Tes',200,res.headers)
-                sql('COMMIT')
-            except Exception:
-                sql('ROLLBACK')
-                raise
-            return dict(id=rid,provider=p,model=m,coding=coding)
+        except (ValueError,IndexError,TypeError,KeyError,AttributeError):
+            continue
+        sql('BEGIN IMMEDIATE')
+        try:
+            if rid is None:
+                rid=sql('INSERT INTO routes(provider,model,secret) VALUES(?,?,?)',
+                        (p,m,vault.encrypt(k.encode()))).lastrowid
+            elif not sql('UPDATE routes SET model=?,active=1 WHERE id=?',(m,rid)).rowcount:
+                raise HTTPException(409,'Rute sudah dihapus.')
+            sql("INSERT OR REPLACE INTO members VALUES(?,?,?)",(rid,tier,coding))
+            sql("UPDATE budgets SET rpd=100 WHERE provider=? AND rpd=0",(p,))
+            sql('INSERT OR IGNORE INTO keyinfo(route) VALUES(?)',(rid,))
+            sql('UPDATE keyinfo SET blocked=0 WHERE route=?',(rid,))
+            if p=='Gemini':
+                assign_project(rid,project)
+            observe(rid,'Tes',200,res.headers)
+            sql('COMMIT')
+        except Exception:
+            sql('ROLLBACK')
+            raise
+        return dict(id=rid,provider=p,model=m,coding=coding,protocol=protocol)
     raise HTTPException(422,'Tidak ada model yang lolos tes. Cek ID, izin chat dan dukungan tools.')
 
 
@@ -522,29 +562,30 @@ async def dashboard(auth=Depends(guard)):
 # open through catalog discovery and multiple upstream inference attempts.
 model_jobs={}
 
-async def run_model_test(body):
+async def run_model_test(body,progress):
     try:
         async with setup_lock:
-            return {'result':await asyncio.wait_for(quick_setup(body),timeout=240)}
+            return {'result':await asyncio.wait_for(quick_setup(body,progress),timeout=240)}
     except HTTPException as exc:
         return {'error':exc.detail,'status':exc.status_code}
     except InvalidToken:
         return {'error':'Periksa MASTER_KEY untuk membuka kunci tersimpan.','status':409}
     except asyncio.TimeoutError:
-        return {'error':'Tes model melewati 240 detik. Periksa koneksi provider.','status':504}
+        return {'error':f"{progress['phase']} · Tes model melewati 240 detik. Model lama tidak diubah.",'status':504}
     except Exception:
         return {'error':'Kesalahan internal saat menguji model. Periksa log container.','status':500}
 
 @app.post('/admin/model-tests',status_code=202)
 async def start_model_test(r:Request,body:dict,auth=Depends(guard)):
     owner=r.cookies[COOKIE]
-    if any(user==owner and not task.done() for user,task in model_jobs.values()):
+    if any(user==owner and not task.done() for user,task,_ in model_jobs.values()):
         raise HTTPException(409,'Tes sebelumnya masih berjalan. Tunggu hingga selesai lalu perbarui dashboard.')
     if len(model_jobs)>=64:
         raise HTTPException(429,'Antrean tes penuh. Tunggu beberapa menit.')
     jid=secrets.token_hex(16)
-    task=asyncio.create_task(run_model_test(body))
-    model_jobs[jid]=(owner,task)
+    progress={'phase':'Menunggu giliran tes','start':time.monotonic()}
+    task=asyncio.create_task(run_model_test(body,progress))
+    model_jobs[jid]=(owner,task,progress)
     task.add_done_callback(lambda _:asyncio.get_running_loop().call_later(300,model_jobs.pop,jid,None))
     return {'job':jid}
 
@@ -556,7 +597,7 @@ async def model_test_status(jid:str,r:Request,response:Response,auth=Depends(gua
     response.headers['Cache-Control']='no-store'
     task=entry[1]
     if not task.done():
-        return {'pending':True}
+        return {'pending':True,'phase':entry[2]['phase'],'elapsed':int(time.monotonic()-entry[2]['start'])}
     return task.result()
 
 
@@ -721,10 +762,14 @@ async def chat(r:Request):
         try:
             scope=(c['id'],route['model'])
             payload=gemini_body(scope,body) if p=='Gemini' else body
-            req=http.build_request('POST',hosts[p]+'/chat/completions',
-                headers={'Authorization':'Bearer '+vault.decrypt(secret).decode()},
-                json={**payload,'model':route['model']})
-            res=await http.send(req,stream=True)
+            key=vault.decrypt(secret).decode()
+            if supports_native(p,route['model'],payload):
+                res=await native_text(http,hosts[p],key,route['model'],payload['messages'])
+            else:
+                req=http.build_request('POST',hosts[p]+'/chat/completions',
+                    headers={'Authorization':'Bearer '+key},
+                    json={**payload,'model':route['model']})
+                res=await http.send(req,stream=True)
             status=res.status_code
             observe(route['id'],'Chat',status,res.headers)
             if status!=200:

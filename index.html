@@ -3,7 +3,7 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f5f6fa;color:#17243d;font:15px/1.5 system-ui}main{width:min(1120px,92%);margin:auto}header,.flex,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.flex{justify-content:space-between}header{padding:22px 0;border-bottom:1px solid #dde2ef}strong{font-size:22px;letter-spacing:-1px}i{font-style:normal;background:#5846ec;color:white;border-radius:12px;padding:5px 10px;margin-right:9px}small,label,p,td{color:#586880}h1{letter-spacing:-1.2px;margin:30px 0 4px}h2{font-size:18px;margin:0 0 14px}section,dialog{background:white;border:1px solid #e3e6ef;border-radius:18px;padding:24px;margin:18px 0;overflow:auto;box-shadow:0 4px 14px #21305705}dialog,#login{width:min(430px,94%);margin:auto}#login{margin-top:12vh}dialog::backdrop{background:#14234277}button,input,select{font:inherit;border:1px solid #dfe3ed;padding:10px 14px;border-radius:10px;background:white;color:inherit}input,select{width:100%;margin:5px 0 16px}button{cursor:pointer;font-weight:600;font-size:14px}button:hover{border-color:#5944df}.primary,.on{background:#5744de;color:white;border-color:transparent}nav{margin-top:24px;gap:6px}nav button{background:transparent;border:none}table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}th,td{font-size:14px;padding:13px 10px;border-bottom:1px solid #edf0f6}th{background:#f7f8fc}td button{padding:5px 9px;margin-right:5px}em{font-style:normal;color:#087559;background:#dcf8ef;border-radius:24px;padding:4px 10px;font-size:13px}.off,#error{color:#a33624;background:#ffede7}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.grid section{margin-bottom:0}b{font-size:29px;display:block}code{overflow-wrap:anywhere;color:#5443ce}#chart{display:flex;height:170px;gap:4%;align-items:end;text-align:center;font-size:12px;color:#65728a}#chart div{flex:1}span{display:block;background:linear-gradient(#7562fa,#bdb4ff);border-radius:6px;margin:6px auto;width:70%}footer{padding:20px 0 50px} @media(max-width:680px){.grid{grid-template-columns:1fr 1fr}section{padding:14px}nav button{padding:8px}#chart{gap:1%}}
 textarea{display:block;width:100%;font:inherit;padding:12px;border:1px solid #dfe3ed;border-radius:10px;margin:6px 0 16px}button:disabled{opacity:.55}.sources{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(440px,100%),1fr));gap:16px}.source{background:#112136;color:#f1f5f9;border:none}.source h2{margin:0}.source p,.source small{color:#bbcbdf}.source button{background:#1c344b;border-color:#36516b;color:#88f1da;padding:7px 10px}.source button:hover{background:#234860}.entry{border-top:1px solid #35516b;margin-top:15px;padding-top:15px}.entry span{background:none;width:auto;margin:0;color:#5eead4}.actions{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-top:10px}.actions button{font-size:13px}.sources section{margin:0}dialog{max-height:90vh;overflow:auto}#login{padding:32px;border-radius:20px}#login h2{font-size:24px;margin:0}#login p{font-size:14px;margin:6px 0 22px}#login .primary{width:100%;padding:13px}#login label{font-weight:600;font-size:14px}.pw{position:relative}.pw input{padding-right:108px}.pw button{position:absolute;right:4px;top:10px;border:0;padding:6px;font-size:12px;color:#5543cf}#error:empty{display:none}#login #error{padding:9px;border-radius:7px}dialog:has(#catalog){width:min(530px,96%)}#catalog{padding:4px;min-height:165px}#catalog option{padding:6px 8px;border-radius:5px}#catalog option:checked{background:#5744de;color:white}#modelResult:empty{display:none}#findModel{margin-top:8px}</style>
-<main><header><strong><i>◈</i>Supergate</strong><small>AI GATEWAY &nbsp; / &nbsp; 3.3.1</small><button id=exit hidden>Keluar</button></header>
+<main><header><strong><i>◈</i>Supergate</strong><small>AI GATEWAY &nbsp; / &nbsp; 3.3.2</small><button id=exit hidden>Keluar</button></header>
 <section id=login><h2>Masuk ke Supergate</h2><p>Gunakan akun administrator untuk mengelola gateway.</p>
 <form id=signin method=post action="/admin/login">
 <label>Username<input type=text id=user name=username required autocomplete=username autocapitalize=none spellcheck=false placeholder="Masukkan username"></label>
@@ -35,7 +35,7 @@ async function api(path='',body){
  if(!r.ok)throw Error(result?.detail||'HTTP '+r.status)
  return result
 }
-async function testModel(body){
+async function testModel(body,report){
  const {job}=await api('/model-tests',body)
  if(!job)throw Error('Server belum mendukung tes latar belakang. Periksa versi Supergate.')
  let failures=0
@@ -47,7 +47,7 @@ async function testModel(body){
    if(++failures<3)continue
    throw Error(error.message+' Perbarui dashboard sebelum mengulang tes.')
   }
-  if(state.pending)continue
+  if(state.pending){if(report)report(state.phase,state.elapsed);continue}
   if(state.error)throw Error(state.error)
   if(!state.result)throw Error('Hasil tes tidak lengkap. Perbarui dashboard.')
   return state.result
@@ -312,7 +312,8 @@ function chooseModel(id){
  function select(){
   confirm.checked=false
   submit.disabled=!list.value||saving
-  choice.textContent=list.value?'Pilihan · '+list.value:''
+  const native=x.provider==='Gemini'&&['gemini-helium','gemini-4-helium'].includes(list.value)&&$('#chatOnly').checked
+  choice.textContent=list.value?'Pilihan · '+list.value+(native?' · Gemini native':' · Chat Completions'):''
  }
  function filter(){
   const q=search.value.trim().toLowerCase()
@@ -342,6 +343,7 @@ function chooseModel(id){
  }
  search.oninput=filter
  list.onchange=select
+ $('#chatOnly').onchange=select
  tier.onchange=select
  reload.onclick=fetchModels
  $('#cancelModel').onclick=()=>modal.close()
@@ -353,7 +355,8 @@ function chooseModel(id){
   Array.from(f.elements).forEach(el=>el.disabled=true)
   out.textContent='Memeriksa akses ke '+model+'…'
   try{
-   const result=await testModel({id,model,tier:tariff,chat_only:$('#chatOnly').checked,confirmed:true})
+   const result=await testModel({id,model,tier:tariff,chat_only:$('#chatOnly').checked,confirmed:true},
+    (phase,seconds)=>{out.textContent=(phase||'Memeriksa akses')+' · '+(seconds||0)+' dtk…'})
    if(out.isConnected)modal.close()
    await load()
    if(!result.coding)alert('Model aktif untuk chat. Rute ini tidak diaktifkan untuk coding.')

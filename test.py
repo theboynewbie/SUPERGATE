@@ -26,10 +26,10 @@ assert key.startswith("sg_")
 assert key not in c.get('/admin').text
 c.headers['Authorization']='Bearer '+key
 assert len(c.get('/v1/models').json()['data'])==3
-async def mock(self,req,**kw):
-    if 'groq' in req.url.host:
+async def mock(self,request,**kw):
+    if 'groq' in request.url.host:
         return httpx.Response(429)
-    if b'"stream":true' in req.content:
+    if b'"stream":true' in request.content:
         return httpx.Response(200,text='data: [DONE]\n\n',headers={'content-type':'text/event-stream'})
     return httpx.Response(200,json={'usage':{'total_tokens':5}})
 with patch.object(httpx.AsyncClient,'send',mock):
@@ -99,13 +99,13 @@ c.headers.pop('Authorization',None)
 a,b='AIza-test-first','AIza-test-second'
 calls=[]
 limit=False
-async def gemini(self,req,**kw):
-    assert req.url.host=='generativelanguage.googleapis.com'
-    if req.method=='GET':
+async def gemini(self,request,**kw):
+    assert request.url.host=='generativelanguage.googleapis.com'
+    if request.method=='GET':
         return httpx.Response(200,json={'data':[{'id':'models/gemini-3.1-flash-lite'}]})
-    if b'ping' in req.content:
+    if b'ping' in request.content:
         return httpx.Response(200,json={'choices':[{'message':{'tool_calls':[{'function':{'name':'ping'}}]}}]})
-    key=req.headers['Authorization'][7:]
+    key=request.headers['Authorization'][7:]
     calls.append(key)
     if limit:
         return httpx.Response(429,headers={'retry-after':'60'})
@@ -136,8 +136,8 @@ for i in [3,4]:
     assert c.post('/admin/project',json=dict(id=i,project='111111111111')).is_success
 assert c.post('/admin/project',json=dict(id=4,project='xxx')).status_code==400
 calls.clear()
-async def failover(self,req,**kw):
-    k=req.headers['Authorization'][7:]
+async def failover(self,request,**kw):
+    k=request.headers['Authorization'][7:]
     calls.append(k)
     if k!=third:
         return httpx.Response(429,headers={'Retry-After':'120'})
@@ -160,14 +160,14 @@ app.sql('UPDATE gemini_wait SET until_ts=0')
 app.sql('UPDATE budgets SET until_ts=0,used=0,rpm=0')
 c.headers.pop('Authorization',None)
 sent=[]
-async def catalog_mock(self,req,**kw):
-    if req.method=='GET':
-        assert req.url.path=='/v1beta/models' and req.headers['x-goog-api-key']==a
-        if 'pageToken' not in req.url.params:
+async def catalog_mock(self,request,**kw):
+    if request.method=='GET':
+        assert request.url.path=='/v1beta/models' and request.headers['x-goog-api-key']==a
+        if 'pageToken' not in request.url.params:
             return httpx.Response(200,json={'models':[dict(name='models/not-chat',supportedGenerationMethods=['embedContent'])],'nextPageToken':'next'})
-        assert req.url.params['pageToken']=='next'
+        assert request.url.params['pageToken']=='next'
         return httpx.Response(200,json={'models':[dict(name='models/'+m,supportedGenerationMethods=['generateContent']) for m in ['new-unlisted-model','reject-me']]})
-    payload=app.json.loads(req.content)
+    payload=app.json.loads(request.content)
     if payload['messages'][0]['content']=='Reply OK.':
         assert 'tools' not in payload and 'tool_choice' not in payload
     sent.append(payload['model'])
@@ -187,6 +187,57 @@ with patch.object(httpx.AsyncClient,'send',catalog_mock):
     assert c.post('/admin/quick',json=dict(id=3,model='new-unlisted-model',chat_only=True,confirmed=True)).is_success
     assert not app.routes_list(3)[0]['coding']
 print('Dynamic model discovery and selection OK')
+
+# Simulate Helium timing out at distinct phases. No second prompt and no model change.
+previous=app.routes_list(3)[0]['model']
+phase='connect'
+attempts=[]
+class Stall(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b': keepalive\n\n'
+        raise httpx.ReadTimeout('hidden private context')
+async def helium_mock(self,request,**kw):
+    if request.method=='GET':
+        if phase=='catalog':
+            raise httpx.ReadTimeout('hidden private context')
+        return httpx.Response(200,json={'models':[dict(name='models/gemini-helium',supportedGenerationMethods=['generateContent'])]})
+    assert request.url.path=='/v1beta/models/gemini-helium:streamGenerateContent'
+    assert request.headers['x-goog-api-key']==a and 'authorization' not in request.headers
+    assert request.url.query==b'alt=sse'
+    attempts.append(phase)
+    if phase=='connect':
+        raise httpx.ConnectTimeout('hidden private context')
+    if phase=='headers':
+        raise httpx.ReadTimeout('hidden private context')
+    if phase=='body':
+        return httpx.Response(200,stream=Stall(),headers={'content-type':'text/event-stream'})
+    if phase=='partial':
+        return httpx.Response(200,json={'candidates':[{'content':{'parts':[{'text':'partial'}]}}]})
+    if phase=='truncated':
+        return httpx.Response(200,json={'candidates':[{'content':{'parts':[{'text':'O'}]},'finishReason':'MAX_TOKENS'}]})
+    if phase=='limit':
+        return httpx.Response(429,headers={'retry-after':'54'})
+    return httpx.Response(200,json={'candidates':[{'content':{'parts':[{'text':'OK'}]},'finishReason':'STOP'}]})
+with patch.object(httpx.AsyncClient,'send',helium_mock):
+    def helium():
+        return c.post('/admin/quick',json=dict(id=3,model='gemini-helium',chat_only=True,confirmed=True))
+    for phase,reason in [('catalog','Katalog Gemini'),('connect','belum terbentuk'),('headers','header respons'),('body','aliran respons')]:
+        res=helium()
+        assert res.status_code==504 and reason in res.json()['detail'] and 'hidden' not in res.text, res.text
+        assert app.routes_list(3)[0]['model']==previous
+    phase='partial'
+    assert helium().status_code==502
+    phase='truncated'
+    assert helium().status_code==422
+    assert app.routes_list(3)[0]['model']==previous
+    phase='success'
+    assert helium().json()['protocol']=='Gemini native'
+    assert app.routes_list(3)[0]['model']=='gemini-helium'
+    phase='limit'
+    assert helium().status_code==429
+    assert app.project_wait('Gemini','111111111111')>0
+    assert attempts==['connect','headers','body','partial','truncated','success','limit']
+print('Helium native and timeout phases OK')
 
 app.sessions.clear()
 assert c.get('/admin').status_code==401
