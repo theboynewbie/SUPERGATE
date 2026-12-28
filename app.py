@@ -87,19 +87,50 @@ async def discover(body):
                     if rid:
                         observe(rid,'Model',check.status_code,check.headers)
                     raise HTTPException(502,f'Pemeriksaan kunci ditolak (HTTP {check.status_code})')
-            res=await http.get(hosts[p]+'/models',headers=headers)
-        if res.status_code!=200:
-            if rid:
-                observe(rid,'Model',res.status_code,res.headers)
-            raise HTTPException(502,f'Daftar model ditolak (HTTP {res.status_code})')
-        obj=res.json()
-        items=obj.get('data',obj.get('models',[]))
-        names=set()
-        for item in items:
-            value=item.get('id') or item.get('name')
-            if isinstance(value,str) and value:
-                names.add(value.removeprefix('models/') if p=='Gemini' else value)
-        if not names:
+            # Prefer Gemini's native catalog for supportedGenerationMethods and displayName.
+            native=p=='Gemini' and hosts[p].endswith('/openai')
+            url=hosts[p].removesuffix('/openai')+'/models' if native else hosts[p]+'/models'
+            params={'pageSize':1000} if native else {}
+            catalog={}
+            seen=set()
+            for _ in range(50):
+                res=await http.get(url,params=params,headers={'x-goog-api-key':k} if native else headers)
+                if native and not seen and res.status_code in (400,404,405):
+                    native=False
+                    url=hosts[p]+'/models'
+                    params={}
+                    continue
+                if res.status_code!=200:
+                    if rid:
+                        observe(rid,'Model',res.status_code,res.headers)
+                    raise HTTPException(502,f'Daftar model ditolak (HTTP {res.status_code})')
+                obj=res.json()
+                for item in obj.get('data',obj.get('models',[])):
+                    value=item.get('id') or item.get('name')
+                    if not isinstance(value,str) or not value:
+                        continue
+                    name=value.removeprefix('models/') if p=='Gemini' else value
+                    methods=item.get('supportedGenerationMethods')
+                    output=(item.get('architecture') or {}).get('output_modalities')
+                    chat=None
+                    if methods is not None:
+                        chat='generateContent' in methods
+                    elif output is not None:
+                        chat='text' in output
+                    if item.get('active') is False or name in ('auto','coding','pool'):
+                        chat=False
+                    label=item.get('displayName') or item.get('name') or name
+                    catalog[name]=dict(id=name,label=str(label).removeprefix('models/'),chat=chat)
+                cursor=obj.get('nextPageToken') or obj.get('next_page_token')
+                if not cursor:
+                    break
+                if cursor in seen:
+                    raise ValueError
+                seen.add(cursor)
+                params['pageToken' if 'nextPageToken' in obj else 'page_token']=cursor
+            else:
+                raise ValueError
+        if not catalog:
             raise ValueError
     except (httpx.HTTPError,AttributeError,ValueError,TypeError):
         if rid:
@@ -107,15 +138,13 @@ async def discover(body):
         raise HTTPException(502,'Tidak dapat membaca daftar model. Periksa koneksi dan izin kunci.')
     if rid:
         observe(rid,'Model',200,res.headers)
-    return dict(models=sorted(names))
+    return dict(models=sorted(catalog),catalog=list(catalog.values()))
 
 
-# Quick setup only considers explicitly supported chat models returned by the account.
+# Serialize model tests so they respect local budgets.
 import asyncio
 from cryptography.fernet import InvalidToken
 setup_lock = asyncio.Lock()
-FLASH = ('gemini-3.1-flash-lite','gemini-3.5-flash-lite','gemini-2.5-flash-lite',
-         'gemini-3.8-flash','gemini-3.6-flash','gemini-3-flash-preview','gemini-2.5-flash')
 sql("""CREATE TABLE IF NOT EXISTS keyinfo(
  route INTEGER PRIMARY KEY, preferred INTEGER DEFAULT 0, calls INTEGER DEFAULT 0,
  successes INTEGER DEFAULT 0, total_tokens INTEGER DEFAULT 0, blocked INTEGER DEFAULT 0)""")
@@ -165,8 +194,14 @@ def use_attempt(p):
     return sql('INSERT INTO traffic(provider,ts) VALUES(?,unixepoch())',(p,)).lastrowid
 
 async def quick_setup(b):
-    if b.get('confirmed') is not True:
-        raise HTTPException(400,'Konfirmasi paket gratis sebelum tes.')
+    selected=b.get('model')
+    tier=b.get('tier','free')
+    if selected is not None and (not isinstance(selected,str) or not 0<len(selected)<=150 or type(b.get('id'))!=int):
+        raise HTTPException(400,'Pilih model untuk kunci tersimpan.')
+    if tier not in ('free','paid') or b.get('confirmed') is not True:
+        raise HTTPException(400,'Konfirmasi tarif sebelum tes.')
+    if tier=='paid' and (selected is None or policy()['free_only']):
+        raise HTTPException(403,'Mode gratis aktif atau model berbayar belum dipilih.')
     rid=b.get('id')
     if rid is not None:
         if type(rid)!=int:
@@ -178,7 +213,7 @@ async def quick_setup(b):
     else:
         k=str(b.get('secret','')).strip()
         p=b.get('provider') or detect(k)
-    if p not in ('Gemini','Groq','OpenRouter') or not k.isascii() or not k.isprintable() or len(k)<12 or ' ' in k:
+    if p not in hosts or (selected is None and p not in ('Gemini','Groq','OpenRouter')) or not k.isascii() or not k.isprintable() or len(k)<12 or ' ' in k:
         raise HTTPException(400,'Key tidak dikenali. Pilih provider atau gunakan pengaturan manual.')
     if detect(k) and detect(k)!=p:
         raise HTTPException(400,'Awalan key tidak sesuai dengan provider.')
@@ -189,27 +224,45 @@ async def quick_setup(b):
                 raise HTTPException(409,f"Sudah ada sebagai #{row['id']}. Gunakan Atur otomatis pada key itu.")
     if not available(budgets()[p]) or project_wait(p,project):
         raise HTTPException(429,'Provider sedang dijeda atau batas lokal tercapai.')
-    catalog=(await discover(dict(provider=p,secret=k)))['models']
-    if p=='Gemini':
-        options=[m for m in FLASH if m in catalog]
-    elif p=='Groq':
-        options=[m for m in ('llama-3.3-70b-versatile','llama-3.1-8b-instant','openai/gpt-oss-20b') if m in catalog]
+    result=await discover(dict(provider=p,secret=k))
+    if selected is not None:
+        item=next((x for x in result['catalog'] if x['id']==selected),None)
+        if not item or item['chat'] is False:
+            raise HTTPException(422,'Model tidak ada dalam katalog saat ini atau tidak mendukung chat.')
+        if p=='OpenRouter' and tier=='free' and not selected.endswith(':free') and selected!='openrouter/free':
+            raise HTTPException(422,'Gunakan varian gratis OpenRouter atau pilih tarif berbayar.')
+        options=[selected]
     else:
-        options=sorted((m for m in catalog if m.endswith(':free')),key=lambda m:('coder' not in m,m))
+        # Provider order, prioritizing declared generation capability over unknowns.
+        options=[]
+        for item in sorted(result['catalog'],key=lambda x:x['chat'] is not True):
+            name=item['id']
+            if item['chat'] is False or not name or len(name)>150:
+                continue
+            if p=='OpenRouter' and not (name.endswith(':free') or name=='openrouter/free'):
+                continue
+            if any(word in name.lower() for word in ('embedding','-tts','image','audio','whisper','video','-live','moderation','transcrib','rerank','guard')):
+                continue
+            options.append(name)
     if not options:
         raise HTTPException(422,'Tidak ada model chat yang cocok dalam katalog. Periksa paket dan model secara manual.')
     tool={'type':'function','function':{'name':'ping','description':'Test connectivity',
           'parameters':{'type':'object','properties':{}}}}
+    chat_only=selected is not None and b.get('chat_only') is True
     async with httpx.AsyncClient(timeout=35,trust_env=False) as http:
         for m in options[:3]:
             if not available(budgets()[p]) or project_wait(p,project):
                 raise HTTPException(429,'Batas lokal tercapai.')
+            if tier=='paid' and policy()['free_only']:
+                raise HTTPException(403,'Mode gratis aktif.')
             attempt=use_attempt(p)
+            prompt='Reply OK.' if chat_only else 'Call the ping tool once. No text.'
+            payload=dict(model=m,messages=[dict(role='user',content=prompt)],max_tokens=1024)
+            if not chat_only:
+                payload.update(tools=[tool],tool_choice='auto')
             try:
                 res=await http.post(hosts[p]+'/chat/completions',
-                    headers={'Authorization':'Bearer '+k},
-                    json=dict(model=m,messages=[dict(role='user',content='Call the ping tool once. No text.')],
-                              tools=[tool],tool_choice='auto',max_tokens=1024))
+                    headers={'Authorization':'Bearer '+k},json=payload)
             except httpx.HTTPError:
                 raise HTTPException(502,'Koneksi gagal. Coba lagi nanti.')
             if res.status_code==429:
@@ -218,13 +271,15 @@ async def quick_setup(b):
             if res.status_code in (401,403):
                 raise HTTPException(403,'Kunci ditolak atau tidak punya izin chat.')
             if res.status_code in (400,404,422):
+                if selected is not None:
+                    raise HTTPException(422,f'Tes model ditolak (HTTP {res.status_code}). Rute lama tetap tersimpan.')
                 continue
             if res.status_code!=200:
                 raise HTTPException(502,f'Tes chat gagal (HTTP {res.status_code}).')
             sql('UPDATE traffic SET tokens=? WHERE rowid=?',(tokens(res.content),attempt))
             try:
                 msg=res.json()['choices'][0]['message']
-                coding=any(t.get('function',{}).get('name')=='ping' for t in msg.get('tool_calls') or [])
+                coding=not chat_only and any(t.get('function',{}).get('name')=='ping' for t in msg.get('tool_calls') or [])
                 if not coding and not msg.get('content'):
                     continue
             except (ValueError,IndexError,TypeError,KeyError,AttributeError):
@@ -236,7 +291,7 @@ async def quick_setup(b):
                             (p,m,vault.encrypt(k.encode()))).lastrowid
                 elif not sql('UPDATE routes SET model=?,active=1 WHERE id=?',(m,rid)).rowcount:
                     raise HTTPException(409,'Rute sudah dihapus.')
-                sql("INSERT OR REPLACE INTO members VALUES(?, 'free', ?)",(rid,coding))
+                sql("INSERT OR REPLACE INTO members VALUES(?,?,?)",(rid,tier,coding))
                 sql("UPDATE budgets SET rpd=100 WHERE provider=? AND rpd=0",(p,))
                 sql('INSERT OR IGNORE INTO keyinfo(route) VALUES(?)',(rid,))
                 sql('UPDATE keyinfo SET blocked=0 WHERE route=?',(rid,))
@@ -476,7 +531,10 @@ async def change(kind:str, body:dict, auth=Depends(guard)):
         sql('UPDATE keyinfo SET preferred=1 WHERE route=?',(rid,))
         return {'ok':True}
     if kind=='discover':
-        return await discover(body)
+        try:
+            return await discover(body)
+        except InvalidToken:
+            raise HTTPException(409,'Periksa MASTER_KEY untuk membuka kunci provider.')
     if kind=='safety':
         if not isinstance(body.get('free_only'),bool):
             raise HTTPException(400)

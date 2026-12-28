@@ -28,8 +28,17 @@ with sync_playwright() as pw:
  pg.wait_for_selector('text=#2 · Utama')
  pg.click('text=Tes semua katalog')
  pg.wait_for_selector('text=2 dari 2 katalog')
+ pg.locator('text=Pilih model').first.click()
+ pg.wait_for_selector('#count:text("3 dari 3")')
+ pg.fill('#findModel','helium')
+ pg.click('#reloadModels')
+ pg.wait_for_selector('#count:text("1 dari 3")')
+ assert pg.input_value('#catalog')=='test-second-chat'
+ pg.check('#confirmModel')
  pg.mouse.move(0,0)
- pg.screenshot(path='preview.png',full_page=True)
+ pg.screenshot(path='preview.png')
+ pg.click('text=Tes & gunakan')
+ pg.wait_for_selector('.entry:has-text("test-second-chat")')
  key=c.post('/admin/clients',json=dict(name='demo',quota=50)).json()['key']
  pg.click('nav >> text=Playground')
  pg.fill('[name=key]',key)

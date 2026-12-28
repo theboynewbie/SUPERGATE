@@ -1,6 +1,12 @@
-# Supergate 3.2
+# Supergate 3.3
 
 Gateway AI self-hosted untuk OpenCode dengan dashboard Bahasa Indonesia, kuota gabungan, failover dan streaming.
+
+## Pilih model dari katalog provider
+
+Buka **Provider → Pilih model** pada kartu key. Katalog dibaca saat dialog dibuka, saat Perbarui katalog ditekan, dan sebelum menyimpan. Kunci tetap berada di server. Cari dengan nama tampilan atau ID. Model yang dinyatakan tidak mendukung chat dinonaktifkan di daftar. Periksa tarif akun, pilih model, lalu klik **Tes & gunakan**. Tes memakai kuota. Jika model hanya menerima chat, centang Chat saja. Hanya tes yang menghasilkan panggilan ping yang mengaktifkan model untuk coding.
+
+Satu rute memakai satu model aktif. Tes yang berhasil mengganti model pada rute itu, mengaktifkan rute dan mengatur tarif sesuai pilihan. Jika tes gagal, model lama tetap tersimpan. Refresh katalog dan upgrade tidak mengganti model. Endpoint /v1/models hanya memublikasikan model aktif yang diizinkan dan alias gateway. Katalog bukan jaminan akses atau tarif gratis. Server tidak memeriksa status tagihan akun secara otomatis.
 
 ## Portal admin
 
@@ -20,11 +26,11 @@ Batas harian dan RPM lokal di Kuota pool tetap berlaku untuk seluruh Gemini. Men
 
 ## Tambah cepat
 
-Untuk upgrade dari v2.1, v3.0 atau v3.1, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.2 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
+Untuk upgrade dari v2.1, v3.0, v3.1 atau v3.2, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.3 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
 
 1. Gunakan proyek Gemini Developer API yang sudah dipastikan berada di Free Tier melalui [AI Studio](https://aistudio.google.com/api-keys). Jangan kirim key ke chat atau masukkan ke Git.
 2. Buka Provider → Tambah cepat. Tempel satu atau beberapa API key, satu per baris. Alternatif untuk Gemini lama, pilih Atur otomatis pada kartu kuncinya. Periksa paket gratis dan konfirmasikan, lalu klik Tes & simpan.
-3. Supergate mengenali awalan Gemini, Groq dan OpenRouter. Jika perlu pilih nama provider sendiri. Katalog dicocokkan dengan daftar model Flash teks, daftar model Groq terpilih atau ID OpenRouter berakhiran :free. Pengaturan manual tetap tersedia untuk model lain.
+3. Supergate mengenali Gemini, Groq dan OpenRouter. Tambah cepat dan Atur otomatis membaca katalog aktual, mendahulukan model dengan dukungan generasi teks, melewati kandidat non-chat yang terdeteksi, lalu menguji hingga tiga kandidat sesuai urutan provider. OpenRouter dibatasi ke varian gratis dalam mode ini. Pilih model tersedia untuk seluruh provider yang tersimpan.
 4. Tes mengirim pesan singkat untuk memanggil tool ping. Hanya rute yang merespons yang disimpan. Respons teks mengaktifkan auto dan pool. Panggilan ping yang berhasil juga mengaktifkan coding. Atur otomatis mengganti model rute lama jika lolos. Tes memakai kuota dan dapat dikenai biaya bila billing aktif. Gateway tidak dapat memastikan paket atau harga akun.
 5. Gunakan kunci aplikasi sg_ yang sudah ada untuk Playground atau OpenCode. Kunci baru dibuat di Kunci API. Kunci provider tidak digunakan langsung pada klien.
 
@@ -54,15 +60,15 @@ Jalankan di server Docker yang dikelola Portainer.
 ```bash
 git clone https://github.com/theboynewbie/SUPERGATE.git
 cd SUPERGATE
-docker build -t supergate:3.2 .
+docker build -t supergate:3.3 .
 ```
 
 Lanjutkan ke langkah 3 dengan file portainer.yml dari repo ini. Langkah 1 dan 2 adalah alternatif jika kamu memakai paket ZIP terpisah.
 
 ## Portainer Docker Standalone
 
-1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.2. Unggah supergate-v32-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v32-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.22-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
-2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.2 .
+1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.3. Unggah supergate-v33-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v33-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.32-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
+2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.3 .
 3. Di environment yang sama pilih Stacks → Add stack → Upload. Nama supergate. Unggah portainer.yml. Matikan opsi menarik image terbaru jika ada.
 4. Isi ADMIN_USERNAME, ADMIN_PASSWORD dan MASTER_KEY seperti pada bagian Portal admin.
 5. Klik Deploy the stack. Tunggu status healthy. Dari laptop jalankan ssh -N -L 4010:127.0.0.1:4010 user@IP_SERVER dan biarkan aktif. Buka http://127.0.0.1:4010 dan masuk dengan username serta password. Untuk akses jaringan privat, BIND_IP dapat diisi IP VPN server. Pakai HTTPS untuk akses di luar tunnel. Hindari akses publik langsung. Untuk reverse proxy pada host, teruskan ke 127.0.0.1:4010 dan matikan buffering SSE.
@@ -97,7 +103,7 @@ volumes:
 Isi variabel DB_FILE dengan nama file .db lama di volume tersebut, tanpa /data/. Jangan jalankan kedua stack bersamaan. Kunci aplikasi lama tetap bisa digunakan dengan database yang sama. Kunci baru berawalan sg_. Jika aplikasi membaca header provider, gunakan X-Supergate-Provider.
 
 ## Upgrade dari Supergate 1.0 atau 2.0
-Build image supergate:3.2. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.2 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
+Build image supergate:3.3. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.3 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
 
 ## Memakai pool di OpenCode
 1. Di Provider tambahkan rute. Di Kuota pool → Atur pilih status tarif sesuai akun, isi batas percobaan harian dan RPM. Centang coding hanya untuk model yang sudah diuji dengan tool calling. Rute manual awalnya di luar pool.
@@ -109,7 +115,7 @@ Build image supergate:3.2. Cadangkan volume saat stack berhenti. Edit stack Supe
 ## Kebijakan baru v2.1
 Mode gratis global aktif saat pertama memasang versi 2.1, termasuk upgrade. Rute tanpa label atau berlabel berbayar tidak akan menerima chat sampai Anda memberi label Gratis atau mematikan mode ini di dashboard. Periksa kembali tarif rute lama. Batasi belanja di akun provider. Permintaan yang sudah berjalan tidak dibatalkan saat mode diubah. Untuk mengaktifkan fallback berbayar di pool, matikan mode global lalu izinkan rute berbayar di Strategi.
 
-Provider → Tes membaca /models dan juga /key untuk OpenRouter. Akses katalog tidak menjamin izin chat dan tidak semua model katalog mendukung chat. Uji dengan kunci aplikasi di Playground. Pesan diteruskan seperti permintaan API biasa, termasuk penggunaan kuota. Health check provider menggunakan tombol cek dan status HTTP chat terakhir, tanpa polling ke layanan eksternal. Kolom Header provider menampilkan nilai rate limit yang tersedia pada respons terakhir. Batas /models bisa berbeda dari chat. Tidak ada sinkronisasi otomatis saldo. Jika tidak ada header, batas lokal tetap digunakan.
+Provider → Tes membaca katalog /models (Gemini menggunakan API native dengan paginasi) dan juga /key untuk OpenRouter. Akses katalog tidak menjamin izin chat dan tidak semua model katalog mendukung chat. Uji dengan kunci aplikasi di Playground. Pesan diteruskan seperti permintaan API biasa, termasuk penggunaan kuota. Health check provider menggunakan tombol cek dan status HTTP chat terakhir, tanpa polling ke layanan eksternal. Kolom Header provider menampilkan nilai rate limit yang tersedia pada respons terakhir. Batas /models bisa berbeda dari chat. Tidak ada sinkronisasi otomatis saldo. Jika tidak ada header, batas lokal tetap digunakan.
 
 Contoh opencode.json membatasi provider ke Supergate dan mengarahkan model kecil ke coding juga. Sesuaikan enabled_providers jika ingin memakai provider lain. Rahasiakan kunci di variabel lingkungan. Uji dengan proyek non-sensitif karena pesan, konteks kode dan hasil tool diteruskan ke provider yang dipilih.
 ```bash

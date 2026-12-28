@@ -155,6 +155,39 @@ with patch.object(httpx.AsyncClient,'send',failover):
     assert ask('pool').status_code==200 and calls[-2:]==[a,third]
 print('Project failover OK')
 
+# A new model is only on page two. Invalid or failed selections preserve the current route.
+app.sql('UPDATE gemini_wait SET until_ts=0')
+app.sql('UPDATE budgets SET until_ts=0,used=0,rpm=0')
+c.headers.pop('Authorization',None)
+sent=[]
+async def catalog_mock(self,req,**kw):
+    if req.method=='GET':
+        assert req.url.path=='/v1beta/models' and req.headers['x-goog-api-key']==a
+        if 'pageToken' not in req.url.params:
+            return httpx.Response(200,json={'models':[dict(name='models/not-chat',supportedGenerationMethods=['embedContent'])],'nextPageToken':'next'})
+        assert req.url.params['pageToken']=='next'
+        return httpx.Response(200,json={'models':[dict(name='models/'+m,supportedGenerationMethods=['generateContent']) for m in ['new-unlisted-model','reject-me']]})
+    payload=app.json.loads(req.content)
+    if payload['messages'][0]['content']=='Reply OK.':
+        assert 'tools' not in payload and 'tool_choice' not in payload
+    sent.append(payload['model'])
+    if sent[-1]=='reject-me':
+        return httpx.Response(400)
+    return httpx.Response(200,json={'choices':[{'message':{'content':'ok'}}]})
+with patch.object(httpx.AsyncClient,'send',catalog_mock):
+    def choose(m):
+        return c.post('/admin/quick',json=dict(id=3,model=m,confirmed=True))
+    assert c.post('/admin/quick',json=dict(id=3,confirmed=True)).json()['model']=='new-unlisted-model'
+    assert choose('missing').status_code==422
+    assert choose('not-chat').status_code==422
+    assert choose('reject-me').status_code==422
+    assert app.routes_list(3)[0]['model']=='new-unlisted-model'
+    assert sent==['new-unlisted-model','reject-me']
+    assert choose('new-unlisted-model').is_success
+    assert c.post('/admin/quick',json=dict(id=3,model='new-unlisted-model',chat_only=True,confirmed=True)).is_success
+    assert not app.routes_list(3)[0]['coding']
+print('Dynamic model discovery and selection OK')
+
 app.sessions.clear()
 assert c.get('/admin').status_code==401
 for i in range(10):

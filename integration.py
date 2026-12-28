@@ -11,13 +11,13 @@ app.hosts['Gemini']='http://127.0.0.1:14011'
 seen=[]
 @mock.get('/models')
 async def models():
-    return {'data':[{'id':'models/gemini-3.1-flash-lite'},{'id':'embedding'}]}
+    return {'data':[{'id':'embedding'}, {'id':'models/test-new-chat'}, {'id':'models/test-second-chat','displayName':'Test Helium'}]}
 
 @mock.post('/chat/completions')
 async def reply(body:dict):
     tools=[t['function']['name'] for t in body.get('tools',[])]
     result=any(m['role']=='tool' and 'SUPERGATE_SAMPLE' in str(m) for m in body['messages'])
-    assert body['model']=='gemini-3.1-flash-lite'
+    assert body['model'] in ('test-new-chat','test-second-chat')
     if tools==['ping']:
         return dict(choices=[dict(message=dict(tool_calls=[dict(function=dict(name='ping'))]))])
     if result:
