@@ -122,37 +122,59 @@ function edit(){
 }
 modal.onclose=()=>$('#editor').replaceChildren()
 const strategies={smart:'Pemakaian terendah + rotasi Gemini',round:'Bergiliran',priority:'Prioritas utama lalu cadangan'}
+function quotaLine(x){
+ const b=data.budgets[x.provider],q=x.quota
+ const used=x.usage?.used??b.used
+ if(q)return `${q.limit-q.left} / ${q.limit} · sisa ${q.left}<br><small>Otomatis · ${new Date(q.stamp*1000).toLocaleTimeString('id-ID')}</small>`
+ if(x.source==='manual')return used+' / '+(b.rpd||'—')+'<br><small>Manual</small>'
+ return (x.provider==='Gemini'?used:x.attempts)+' percobaan lokal<br><small>Adaptif · batas belum diketahui</small>'
+}
 function poolView(){
  const cfg=data.policy,b=data.budgets
  const names=[...new Set(data.routes.filter(x=>x.active&&!x.blocked&&(x.tier==='free'||(!cfg.free_only&&cfg.paid&&x.tier==='paid'))).map(x=>x.provider))]
  const sum=f=>names.reduce((n,p)=>n+f(b[p].pool||b[p]),0)
  const total=sum(x=>x.rpd),left=sum(x=>Math.max(0,x.rpd-x.used))
- const ready=sum(x=>x.provider==='Gemini'?x.ready:(!data.routes.some(r=>r.provider===x.provider&&r.active&&!r.blocked&&!r.project_wait&&(r.tier==='free'||(!cfg.free_only&&cfg.paid&&r.tier==='paid')))||x.wait||x.rpm&&x.recent>=x.rpm?0:Math.max(0,x.rpd-x.used)))
+ const unknown=sum(x=>x.unknown||0)
+ const ready=sum(x=>x.ready!==undefined?x.ready:(!data.routes.some(r=>r.provider===x.provider&&r.active&&!r.blocked&&!r.project_wait&&!r.quota_wait&&(r.tier==='free'||(!cfg.free_only&&cfg.paid&&r.tier==='paid')))||x.wait||x.rpm&&x.recent>=x.rpm?0:Math.max(0,x.rpd-x.used)))
  return `<section><div class=flex><h2>Kuota gabungan · model <code>pool</code></h2><button onclick="settings()">Strategi</button></div>
- <b>${left.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')}</b>
- <progress style="width:100%;accent-color:#5744de" value="${left}" max="${total||1}"></progress>
- <p>Sisa percobaan lokal hari ini · ${ready} pada provider yang siap · reset 00.00 UTC</p>
+ ${total?`<b>${left.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')} tersisa</b>
+ <progress style="width:100%;accent-color:#5744de" value="${left}" max="${total}"></progress>
+ <p>${ready} permintaan siap digunakan dari kuota terukur dan batas manual.</p>`:'<b>Belum ada batas harian terukur</b>'}
+ ${unknown?`<p>${unknown} kelompok adaptif tidak masuk total. Rute aktif tetap bisa dipakai saat batas belum diketahui.</p>`:''}
+ ${names.some(p=>b[p].legacy&&b[p].mode==='auto')?'<p>Batas lama 100/hari dialihkan ke Otomatis. Pilih Atur → Manual jika ingin membatasinya kembali.</p>':''}
  ${badge(cfg.free_only||!cfg.paid,!cfg.free_only&&cfg.paid?'Berbayar diizinkan':'Hanya label gratis')} &nbsp; ${strategies[cfg.strategy]}
- <p>Batas lokal per proyek Gemini atau per provider lain, termasuk trafik dari luar pool melalui Supergate. Cek tarif di akun provider sebelum memberi label gratis. </p>
- </section><section><h2>Rute dan batas provider</h2>${table(['Provider / Model','Pool','Hari ini','RPM','TPM','Status',''],data.routes.map(x=>{
+ <p>Otomatis mengikuti data provider jika tersedia. Adaptif memantau pemakaian dan menjeda rute saat dibatasi. Batas manual direset pukul 00.00 UTC.</p>
+ </section><section><h2>Rute dan batas provider</h2>${table(['Provider / Model','Pool','Pemakaian harian','RPM lokal','TPM lokal','Status',''],data.routes.map(x=>{
  const z={...b[x.provider],...x.usage}
- const status=x.blocked?'Ditolak':x.project_wait?'Jeda '+x.project_wait+' dtk':!x.active?'Nonaktif':z.wait?'Jeda '+z.wait+' dtk':z.rpd&&z.used>=z.rpd?'Batas harian':z.rpm&&z.recent>=z.rpm?'Batas RPM':'Siap'
- return [esc(x.provider)+' #'+x.id+'<br><small>'+(x.project?'Proyek '+esc(x.project)+' · ':'')+esc(x.model)+'</small>',({off:'Di luar',free:'Gratis',paid:'Berbayar'})[x.tier]+(x.coding&&x.tier!='off'?' · coding':''),z.used+' / '+(z.rpd||'∞'),z.recent+' / '+(z.rpm||'∞'),z.tpm,badge(status==='Siap',status),'<button onclick="settings('+x.id+')">Atur</button>']
+ const status=x.blocked?'Ditolak':x.quota_wait?'Jeda '+x.quota_wait+' dtk':x.project_wait?'Jeda '+x.project_wait+' dtk':!x.active?'Nonaktif':z.wait?'Jeda '+z.wait+' dtk':z.rpd&&z.used>=z.rpd?'Batas harian':z.rpm&&z.recent>=z.rpm?'Batas RPM':'Siap'
+ return [esc(x.provider)+' #'+x.id+'<br><small>'+(x.account?esc(x.account)+' · ':'')+(x.project?'Proyek '+esc(x.project)+' · ':'')+esc(x.model)+'</small>',({off:'Di luar',free:'Gratis',paid:'Berbayar'})[x.tier]+(x.coding&&x.tier!='off'?' · coding':''),quotaLine(x),z.recent+(z.rpm?' / '+z.rpm:''),z.tpm,badge(status==='Siap',status),'<button onclick="settings('+x.id+')">Atur</button>']
  }),'Tambahkan rute di menu Provider terlebih dahulu.')}
- <p>Kunci Gemini satu proyek berbagi angka yang sama. Provider lain berbagi batas per provider. RPM dan TPM dihitung selama 60 detik. TPM hanya mencakup token yang dilaporkan.</p></section>`
+ <p>Kunci Gemini satu proyek berbagi angka yang sama. Gunakan label berbeda hanya untuk akun Groq atau OpenRouter yang kuotanya terpisah. Setiap akun dihitung sekali. RPM dan TPM dihitung selama 60 detik. TPM hanya mencakup token yang dilaporkan.</p></section>`
 }
 function settings(id){
  const x=data.routes.find(v=>v.id===id), z=x&&data.budgets[x.provider], f=$('#editor')
  f.innerHTML=(x?`<h2>${esc(x.provider)} · ${esc(x.model)}</h2>
  <label>Keanggotaan rute<select name=tier><option value=off>Di luar pool</option><option value=free>Gratis (sudah saya cek)</option><option value=paid>Berbayar</option></select></label>
  <label><input style="width:auto" type=checkbox name=coding ${x.coding?'checked':''}> Mendukung coding dan tool calling</label>
- <p>${x.provider==='Gemini'?'Batas ini diterapkan per proyek Gemini. Nilainya sama untuk setiap proyek.':'Batas ini berlaku untuk semua rute '+esc(x.provider)+', termasuk auto.'}</p>
+ <label>Mode kuota untuk semua rute ${esc(x.provider)}<select name=mode><option value=auto>Otomatis</option><option value=adaptive>Adaptif</option><option value=manual>Manual</option></select></label>
+ <small id=modeHint></small>
+ ${['Groq','OpenRouter'].includes(x.provider)?`<label>Label akun untuk rute ini (opsional)<input name=account maxlength=48 placeholder="Misalnya akun-1" value="${esc(x.account)}"></label><small>Isi label yang sama untuk satu akun. Tanpa label, kunci dianggap satu akun. Jangan masukkan API key.</small>`:''}
+ <fieldset id=manualLimits><legend>${x.provider==='Gemini'?'Batas per proyek Gemini':'Batas bersama provider'}</legend>
  <label>Percobaan per hari<input type=number name=rpd min=0 required value="${z.rpd}"></label>
- <label>Percobaan per menit (0 tanpa batas)<input type=number name=rpm min=0 required value="${z.rpm}"></label>`:
+ <label>Percobaan per menit (0 tanpa batas)<input type=number name=rpm min=0 required value="${z.rpm}"></label></fieldset>`:
  `<h2>Strategi pool, coding dan rotasi Gemini</h2><select name=strategy>${Object.entries(strategies).map(([k,v])=>'<option value="'+k+'">'+v+'</option>').join('')}</select>
  <label><input style="width:auto" type=checkbox name=paid ${data.policy.free_only?'disabled':data.policy.paid?'checked':''}> Izinkan rute berbayar setelah gratis</label><p>Label tarif ditentukan admin. Provider tetap bisa mengenakan biaya.</p>`)+
  '<div class=flex><button type=button onclick="modal.close()">Batal</button><button class=primary>Simpan</button></div>'
  f.querySelector('select').value=x?x.tier:data.policy.strategy
+ if(x){
+   const mode=f.elements.mode,box=f.querySelector('#manualLimits')
+   mode.value=z.mode
+   mode.onchange=()=>{
+     box.hidden=box.disabled=mode.value!=='manual'
+     f.querySelector('#modeHint').textContent={auto:'Membaca batas provider jika tersedia, lalu memakai mode adaptif jika data belum tersedia.',adaptive:'Mengikuti respons 429 dan waktu tunggu provider tanpa batas harian lokal.',manual:'Berlaku juga untuk auto dan tes chat. Batas provider tetap berlaku.'}[mode.value]
+   }
+   mode.onchange()
+ }
  f.onsubmit=async e=>{
  e.preventDefault()
  const form=new FormData(f)
@@ -160,7 +182,7 @@ function settings(id){
  }
  modal.showModal()
 }
-setInterval(()=>{if(data&&!modal.open&&!document.hidden&&[0,3,4].includes(tab))load().catch(()=>{})},10000)
+setInterval(()=>{if(data&&!modal.open&&!document.hidden&&[0,1,3,4].includes(tab))load().catch(()=>{})},10000)
 function safety(){
  const on=data.policy.free_only
  return `<section><div class=flex><strong style="font-size:17px">Mode gratis global ${badge(on,on?'Aktif':'Nonaktif')}</strong><button onclick="toggleSafety()">${on?'Nonaktifkan':'Aktifkan'}</button></div><p>${on?'Hanya rute berlabel Gratis yang bisa menerima chat. Atur label di Kuota pool.':'Auto dan ID langsung dapat memakai seluruh rute aktif.'} Cek tarif di akun provider. Label manual tidak menjamin biaya nol.</p></section>`
@@ -223,14 +245,14 @@ function sourceView(){
  const cards=groups.map(p=>{
  const items=data.routes.filter(x=>x.provider===p),b=data.budgets[p].combined||data.budgets[p]
  const rotate=p==='Gemini'&&data.policy.strategy!=='priority'
- const first=items.find(x=>!x.project_wait&&x.active&&!x.blocked&&(!data.policy.free_only||x.tier==='free'))
+ const first=items.find(x=>!x.quota_wait&&!x.project_wait&&x.active&&!x.blocked&&(!data.policy.free_only||x.tier==='free'))
  return `<section class=source><div class=flex><h2>${esc(p)}</h2>${badge(!b.wait,b.wait?'Jeda '+b.wait+' dtk':items.length+' kunci')}</div>
- <small>Percobaan lokal hari ini · ${b.used} / ${b.rpd||'∞'}</small>
+ <small>${b.rpd?(b.mode==='auto'?'Pemakaian terukur':'Percobaan lokal hari ini')+' · '+b.used+' / '+b.rpd:(b.local??b.used)+' percobaan lokal hari ini · batas belum diketahui'}</small>
  ${b.rpd?'<progress style="width:100%;accent-color:#2dd4bf" value="'+b.used+'" max="'+b.rpd+'"></progress>':''}
- ${p==='Gemini'?`<small style="display:block">${rotate?'Rotasi + failover':'Prioritas + failover'} · ${data.budgets.Gemini.rpd||'∞'} per proyek per hari</small>${items.some(x=>!x.project)?'<p>Isi nomor proyek pada setiap kunci. Kunci tanpa nomor tidak menambah kuota gabungan.</p>':''}`:''}
- ${items.map(x=>`<div class=entry><div class=flex><span style="display:inline">#${x.id} · ${x.blocked?'Ditolak':x.project_wait?'Jeda '+x.project_wait+' dtk':!x.active?'Jeda':x.tier!=='free'&&data.policy.free_only?'Di luar mode gratis':rotate?'Rotasi':x===first?'Utama':'Cadangan'}</span><small>${x.coding?'Chat + coding':'Chat'} · ${x.tier==='free'?'Gratis':x.tier==='paid'?'Berbayar':'Di luar pool'}</small></div>
+ ${p==='Gemini'?`<small style="display:block">${rotate?'Rotasi + failover':'Prioritas + failover'} · ${data.budgets.Gemini.rpd?data.budgets.Gemini.rpd+' per proyek per hari':'Adaptif per proyek'}</small>${items.some(x=>!x.project)?'<p>Isi nomor proyek pada setiap kunci. Kunci tanpa nomor tidak menambah kuota gabungan.</p>':''}`:''}
+ ${items.map(x=>`<div class=entry><div class=flex><span style="display:inline">#${x.id} · ${x.blocked?'Ditolak':x.quota_wait?'Jeda '+x.quota_wait+' dtk':x.project_wait?'Jeda '+x.project_wait+' dtk':!x.active?'Jeda':x.tier!=='free'&&data.policy.free_only?'Di luar mode gratis':rotate?'Rotasi':x===first?'Utama':'Cadangan'}</span><small>${x.coding?'Chat + coding':'Chat'} · ${x.tier==='free'?'Gratis':x.tier==='paid'?'Berbayar':'Di luar pool'}</small></div>
  <div style="overflow-wrap:anywhere">${esc(x.model)}</div><small>${x.successes}/${x.calls} berhasil · ${x.total_tokens} token</small>
- ${x.project?`<small style="display:block">Proyek ${x.project} · ${x.usage.used} / ${data.budgets.Gemini.rpd||'∞'} percobaan hari ini</small>`:''}
+ <small style="display:block">${x.project?'Proyek '+esc(x.project)+' · ':x.account?esc(x.account)+' · ':''}${quotaLine(x)}</small>
  <div class=actions>${p==='Gemini'?'<button onclick="projectForm('+x.id+')">Proyek · '+(x.project||'Belum diatur')+'</button>':''}${!rotate&&x!==first?'<button onclick="primary('+x.id+')">Jadikan utama</button>':''}
  <button onclick="chooseModel(${x.id})">Pilih model</button>
  ${data.quick.includes(p)?'<button onclick="quick('+x.id+')">Atur otomatis</button>':''}
@@ -238,7 +260,7 @@ function sourceView(){
  }).join('')
  return `<section class=source><div class=flex><h2>Hubungkan API key</h2><button onclick="quick()">+ Tambah cepat</button></div>
  <p>Tempel satu atau beberapa kunci. Supergate membaca katalog dan menguji chat sebelum menyimpan. Provider yang tersedia · ${data.quick.map(p=>p==="Gemini"?"Google AI (Gemini)":p).join(", ")}.</p>
- <div class=actions><button onclick="testAll(this)">Tes semua katalog</button><small id=batch>Isi nomor proyek Gemini agar saat HTTP 429, proyek lain yang siap bisa langsung dicoba. Setiap proyek independen menambah batas lokal satu kali.</small></div></section>
+ <div class=actions><button onclick="testAll(this)">Tes semua katalog</button><small id=batch>Isi nomor proyek Gemini agar saat HTTP 429, proyek lain yang siap bisa langsung dicoba. Proyek yang sama berbagi kuota.</small></div></section>
  <div class=sources>${cards}</div>`
 }
 async function primary(id){try{await api('/primary',{id});await load()}catch(e){alert(e.message)}}
@@ -273,7 +295,7 @@ function quick(id){
  <div id=coaHelp hidden><p><a href="https://coarena.ai/account/api" target="_blank" rel="noopener noreferrer">Buka pengaturan API CoArena ↗</a></p>
  <small>Gunakan kunci pribadi coa_… dengan izin <b>inference:write</b>. Baca syarat Model API sebelum menyetujui. CoArena menyimpan permintaan dan jawaban serta dapat melisensikan data tersebut. Hindari data sensitif.</small></div>
  ${!old?'<div id=googleProject hidden><label>Nomor proyek Google Cloud (opsional, Gemini)<input name=project inputmode=numeric pattern="[1-9][0-9]{0,19}" placeholder="Satu proyek per impor"></label><small>Masukkan bersama hanya key Gemini dari proyek yang sama. Tanpa nomor, jeda berlaku bersama.</small></div>':''}
- <p>AI Horde, BazaarLink, Cloudflare AI, CoArena, Kado, Kilo dan TokenRouter diuji untuk chat. Untuk coding, gunakan Pilih model setelah disimpan. Tes mengirim pesan singkat, hingga 3 percobaan per key. Batas lokal awal 100/hari jika belum diatur. Kuota asli mengikuti provider.</p>
+ <p>AI Horde, BazaarLink, Cloudflare AI, CoArena, Kado, Kilo dan TokenRouter diuji untuk chat. Untuk coding, gunakan Pilih model setelah disimpan. Tes mengirim pesan singkat, hingga 3 percobaan per key. Mode awal otomatis mengikuti data kuota yang tersedia. Kuota asli mengikuti provider.</p>
  <label><input style="width:auto" type=checkbox name=confirmed required> Saya sudah memeriksa paket gratis akun provider ini. Model dipilih dari katalog provider. Tes bisa dikenai biaya jika billing aktif.</label>
  <pre id=results style="white-space:pre-wrap"></pre><div class=flex><button type=button onclick="modal.close()">Tutup</button><button class=primary>Tes &amp; simpan</button></div>`
  if(!old){

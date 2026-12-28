@@ -2,6 +2,7 @@ import os, sqlite3, secrets, hashlib, base64, time, json
 from pathlib import Path
 from contextlib import nullcontext
 import provider_keys as pk
+import quota
 from gemini_text import supports_native, native_text
 import httpx
 from fastapi import FastAPI, Request, HTTPException, Depends
@@ -55,6 +56,8 @@ sql("CREATE TABLE IF NOT EXISTS safety(id INTEGER PRIMARY KEY, free_only INTEGER
 sql("INSERT OR IGNORE INTO safety VALUES(1,1)")
 sql("""CREATE TABLE IF NOT EXISTS checks(
  route INTEGER,source TEXT,status INTEGER,stamp TEXT,limits TEXT,PRIMARY KEY(route,source))""")
+
+quotas=quota.Quotas(sql)
 
 def observe(route,source,status,headers=None):
     fields=('limit-requests','remaining-requests','reset-requests',
@@ -161,7 +164,40 @@ async def discover(body, client=None):
         raise HTTPException(502,'Tidak dapat membaca daftar model. Periksa koneksi dan izin kunci.')
     if rid:
         observe(rid,'Model',200,res.headers)
-    return dict(models=sorted(catalog),catalog=list(catalog.values()))
+    reading=quota.openrouter(check) if p=='OpenRouter' else None
+    if reading and rid:
+        current=routes_list(rid)
+        if current:
+            quotas.record(current[0],reading)
+    return dict(models=sorted(catalog),catalog=list(catalog.values()),reading=reading)
+
+_syncing=set()
+async def sync_router(r,key):
+    try:
+        async with httpx.AsyncClient(timeout=5,trust_env=False) as client:
+            _,headers=pk.connection('OpenRouter',hosts['OpenRouter'],key)
+            res=await client.get(hosts['OpenRouter']+'/key',headers=headers)
+            current=routes_list(r['id'])
+            if res.status_code==200 and current and quotas.bucket(current[0])==quotas.bucket(r):
+                quotas.record(r,quota.openrouter(res))
+    except httpx.HTTPError:
+        pass
+    finally:
+        _syncing.discard(quotas.bucket(r))
+
+def schedule_sync(r,key):
+    bucket=quotas.bucket(r)
+    if bucket in _syncing or not quota.free_model(r['model']) or r['mode']!='auto':
+        return
+    q=r.get('quota')
+    if q and q['left']>1 and time.time()-q['stamp']<60:
+        return
+    _syncing.add(bucket)
+    task=asyncio.create_task(sync_router(r,key))
+    sync_tasks.add(task)
+    task.add_done_callback(sync_tasks.discard)
+
+sync_tasks=set()
 
 
 # Serialize model tests so they respect local budgets.
@@ -295,6 +331,7 @@ async def _quick_setup(b,http,progress):
     chat_only=p in pk.EXTRA if selected is None else b.get('chat_only') is True
     base,headers=pk.connection(p,hosts[p],k)
     pending=deque(options[:3])
+    router_reading=result['reading']
     unavailable=None
     for index in range(3):
         if not pending:
@@ -304,6 +341,17 @@ async def _quick_setup(b,http,progress):
             raise HTTPException(429,'Batas lokal tercapai.')
         if tier=='paid' and policy()['free_only']:
             raise HTTPException(403,'Mode gratis aktif.')
+        existing=routes_list(rid) if rid else []
+        if existing and existing[0]['model']==m and existing[0]['quota_wait']:
+            raise HTTPException(429,'Kuota rute belum tersedia. Periksa Kuota pool.')
+        probe_route=dict(provider=p,model=m,project=project,
+                         account=existing[0]['account'] if existing else '')
+        if router_reading and quota.free_model(m):
+            if not router_reading[1]:
+                raise HTTPException(429,'Kuota harian model gratis OpenRouter habis.')
+            quotas.record(probe_route,router_reading)
+            router_reading=None
+        quotas.attempt(probe_route)
         attempt=use_attempt(p,project)
         prompt='Reply OK.' if chat_only else 'Call the ping tool once. No text.'
         payload=dict(model=m,messages=[dict(role='user',content=prompt)],max_tokens=1024)
@@ -341,6 +389,8 @@ async def _quick_setup(b,http,progress):
             if rid:
                 observe(rid,'Tes',502)
             raise HTTPException(502,f'Koneksi {protocol} bermasalah ({type(exc).__name__}).')
+        if p=='Groq':
+            quotas.record(probe_route,quota.groq(res.headers))
         if rid and res.status_code!=200:
             observe(rid,'Tes',res.status_code,res.headers)
         if p=='CoArena' and res.status_code in (200,401,403):
@@ -363,7 +413,7 @@ async def _quick_setup(b,http,progress):
         if res.content.lstrip().startswith(b'<'):
             raise HTTPException(502,f'{p} mengembalikan HTML saat tes model (HTTP {res.status_code}). Periksa koneksi keluar server.')
         if res.status_code==429:
-            cooldown(p,429,res.headers.get('retry-after'),project)
+            cooldown(p,429,await quota.retry_hint(p,res),project,rid,probe_route)
             raise HTTPException(429,'Provider membatasi permintaan. Tunggu cooldown dan cek kuota proyek.')
         if res.status_code in (401,403):
             raise HTTPException(403,'Kunci ditolak atau tidak punya izin chat.')
@@ -393,11 +443,12 @@ async def _quick_setup(b,http,progress):
             elif not sql('UPDATE routes SET model=?,active=1 WHERE id=?',(m,rid)).rowcount:
                 raise HTTPException(409,'Rute sudah dihapus.')
             sql("INSERT OR REPLACE INTO members VALUES(?,?,?)",(rid,tier,coding))
-            sql("UPDATE budgets SET rpd=100 WHERE provider=? AND rpd=0",(p,))
+
             sql('INSERT OR IGNORE INTO keyinfo(route) VALUES(?)',(rid,))
             sql('UPDATE keyinfo SET blocked=0 WHERE route=?',(rid,))
             if p=='Gemini':
                 assign_project(rid,project)
+            quotas.success(probe_route)
             observe(rid,'Tes',200,res.headers)
             sql('COMMIT')
         except Exception:
@@ -413,11 +464,11 @@ def policy():
     return dict(sql('SELECT policy.*,free_only FROM policy JOIN safety USING(id)').fetchone())
 
 def budgets():
-    result={x['provider']:x for x in rows("""SELECT b.provider,rpd,rpm,
+    result={x['provider']:x for x in rows("""SELECT b.provider,rpd,rpm,q.mode,q.legacy,
         CASE WHEN day=date('now') THEN used ELSE 0 END used,
         max(0,until_ts-unixepoch()) wait,
         count(t.ts) recent,coalesce(sum(t.tokens),0) tpm
-        FROM budgets b LEFT JOIN traffic t ON b.provider=t.provider AND t.ts>unixepoch()-60
+        FROM budgets b JOIN quota_mode q ON q.provider=b.provider LEFT JOIN traffic t ON b.provider=t.provider AND t.ts>unixepoch()-60
         GROUP BY b.provider""")}
 
     # Older databases have only provider totals. Keep that usage as a shared
@@ -450,7 +501,10 @@ def combined_budget(b,routes):
     return out
 
 def routes_list(rid=None):
-    query="""SELECT id,provider,model,active,coalesce(tier,'off') tier,coalesce(coding,0) coding,
+    query="""SELECT id,provider,model,active,
+            (SELECT mode FROM quota_mode WHERE provider=routes.provider) mode,
+            coalesce((SELECT label FROM quota_account WHERE route=routes.id),'') account,
+            coalesce(tier,'off') tier,coalesce(coding,0) coding,
             coalesce(preferred,0) preferred,coalesce(calls,0) calls,coalesce(successes,0) successes,
             coalesce(total_tokens,0) total_tokens,coalesce(blocked,0) blocked,
             coalesce(g.project,'') project,coalesce(rt.attempt,0) last_turn,
@@ -459,9 +513,9 @@ def routes_list(rid=None):
             ELSE 0 END project_wait
             FROM routes LEFT JOIN members ON id=members.route LEFT JOIN keyinfo ON id=keyinfo.route
             LEFT JOIN route_turn rt ON rt.route=id LEFT JOIN gemini_routes g ON g.route=id LEFT JOIN gemini_wait w ON w.project=g.project"""
-    if rid is None:
-        return rows(query+' ORDER BY preferred DESC,id')
-    return list(map(dict,sql(query+' WHERE id=?',(rid,))))
+    result=rows(query+' ORDER BY preferred DESC,id') if rid is None else list(map(dict,sql(query+' WHERE id=?',(rid,))))
+    quotas.decorate(result)
+    return result
 
 def configure(b):
     if 'strategy' in b:
@@ -470,18 +524,26 @@ def configure(b):
         sql('UPDATE policy SET strategy=?,paid=?',(b['strategy'],b.get('paid') is True))
         return
     route=sql('SELECT provider FROM routes WHERE id=?',(b.get('id'),)).fetchone()
+    mode=b.get('mode','manual')
+    account=b.get('account','')
+    if mode not in ('auto','adaptive','manual') or not isinstance(account,str) or len(account)>48 or pk.detect(account) or any(
+            not (ch.isalnum() or ch in '-_.') for ch in account):
+        raise HTTPException(400,'Periksa mode kuota dan label akun (huruf, angka, titik, - atau _).')
     try:
-        daily,minute=int(b['rpd']),int(b['rpm'])
+        daily,minute=(int(b['rpd']),int(b['rpm'])) if mode=='manual' else (0,0)
     except (ValueError,TypeError,KeyError):
         raise HTTPException(400,'Batas harus berupa angka')
-    if not route or b.get('tier') not in ('off','free','paid') or not 0<=daily<=100000000 or not 0<=minute<=1000000 or (not daily and b['tier']!='off'):
+    if not route or b.get('tier') not in ('off','free','paid') or not 0<=daily<=100000000 or not 0<=minute<=1000000 or (mode=='manual' and not daily and b['tier']!='off'):
         raise HTTPException(400,'Isi batas harian positif untuk anggota pool')
     p=route[0]
-    if not daily and sql("""SELECT 1 FROM members JOIN routes ON route=id
+    if mode=='manual' and not daily and sql("""SELECT 1 FROM members JOIN routes ON route=id
           WHERE provider=? AND id!=? AND tier!='off'""",(p,b['id'])).fetchone():
         raise HTTPException(400,'Provider masih memiliki anggota pool')
     sql("INSERT OR REPLACE INTO members VALUES(?,?,?)",(b['id'],b['tier'],b.get('coding') is True))
     sql("UPDATE budgets SET rpd=?,rpm=? WHERE provider=?",(daily,minute,p))
+    sql("UPDATE quota_mode SET mode=?,legacy=0 WHERE provider=?",(mode,p))
+    if p in ('Groq','OpenRouter') and 'account' in b:
+        sql('INSERT OR REPLACE INTO quota_account VALUES(?,?)',(b['id'],account.lower()))
 
 def available(b):
     return not b['wait'] and (not b['rpd'] or b['used']<b['rpd']) and (not b['rpm'] or b['recent']<b['rpm'])
@@ -500,7 +562,7 @@ def candidates(model,session):
     if not choices:
         raise HTTPException(404,'Tidak ada rute yang diizinkan. Cek mode gratis dan keanggotaan pool.')
     combined=combined_budget(budget['Gemini'],choices)
-    choices=[x for x in choices if not x['project_wait']
+    choices=[x for x in choices if not x['project_wait'] and not x['quota_wait']
              and available(route_budget(budget[x['provider']],x['project']))
              and (x['provider']!='Gemini' or available(combined))]
     budget['Gemini']=combined
@@ -535,8 +597,19 @@ def candidates(model,session):
             elif session:
                 rank=digest(session+':'+p)
             else:
-                rank=b['used']/max(1,b['rpd'])
-            return x['tier']=='paid',rank
+                q=x.get('quota')
+                if q:
+                    rank=1-q['left']/q['limit']
+                elif b['rpd']:
+                    rank=b['used']/b['rpd']
+                else:
+                    # Unknown capacity is not zero or infinite. Prefer less-used
+                    # adaptive routes without inventing a daily request limit.
+                    rank=0.5
+            tie=0
+            if cfg['strategy']=='smart' and not session and x['source']=='adaptive':
+                tie=b['used'] if p=='Gemini' else x['attempts']
+            return x['tier']=='paid',rank,tie
         choices.sort(key=score)
     return choices
 
@@ -544,7 +617,7 @@ def reserve(x,model):
     cfg=policy()
     current=next(iter(routes_list(x['id'])),None)
     p=x['provider']
-    if not current or current["project_wait"] or current["project"]!=x["project"] or not allowed(current,model,cfg):
+    if not current or current["quota_wait"] or current["project_wait"] or current["project"]!=x["project"] or not allowed(current,model,cfg):
         return None
     b=budgets()[p]
     if not available(route_budget(b,current['project'])):
@@ -553,6 +626,7 @@ def reserve(x,model):
         return None
     if model in ('pool','coding'):
         sql('INSERT OR REPLACE INTO turns VALUES(?,?)',(model,p))
+    quotas.attempt(current)
     return use_attempt(p,current["project"],current["id"])
 
 def retry_seconds(retry,delay):
@@ -563,8 +637,14 @@ def retry_seconds(retry,delay):
             pass
     return delay
 
-def cooldown(p,status,retry,project="",rid=None):
+def cooldown(p,status,retry,project="",rid=None,probe=None):
     delay=retry_seconds(retry,{402:3600,429:60}.get(status,15))
+    if status==429:
+        current=probe or (next(iter(routes_list(rid)),None) if rid is not None else None)
+        if current:
+            delay=quotas.limited(current,retry_seconds(retry,None))
+            if p in ('Groq','OpenRouter') and budgets()[p]['mode']!='manual':
+                return
     if p=='Gemini' and rid is not None and (status>=500 or status==408):
         sql('UPDATE route_turn SET until_ts=max(until_ts,unixepoch()+?) WHERE route=?',
             (max(1,min(31536000,delay)),rid))
@@ -681,6 +761,16 @@ async def dashboard(auth=Depends(guard)):
         g[name]['ready']=min(max(0,total['rpd']-total['used']),
             sum(max(0,g['rpd']-route_budget(g,k)['used']) for k in ready)) if available(total) else 0
     del g['projects']
+    for p,b in limits.items():
+        if b['mode']=='manual':
+            continue
+        for name,mode in [('combined','auto'),('pool','pool')]:
+            eligible=[r for r in routes if r['provider']==p and allowed(r,mode,cfg)]
+            summary=quota.summary(eligible)
+            b[name]=dict(summary,provider=p,wait=b['wait'],rpm=0,recent=b['recent'],
+                         local=b['used'],mode=b['mode'])
+            if b['wait']:
+                b[name]['ready']=0
     return dict(checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),quick=pk.QUICK,prefixes=pk.PREFIX,labels=pk.LABEL,routes=routes,budgets=limits,policy=cfg,
         clients=rows("""SELECT id,name,active,quota,CASE WHEN day=date('now') THEN used ELSE 0 END used
                         FROM clients ORDER BY id DESC"""),
@@ -775,6 +865,7 @@ async def change(kind:str, body:dict, auth=Depends(guard)):
     if isinstance(body.get('id'),int):
         if body.get('delete') is True:
             if kind=='routes':
+                sql('DELETE FROM quota_account WHERE route=?',(body['id'],))
                 sql('DELETE FROM gemini_routes WHERE route=?',(body['id'],))
                 sql('DELETE FROM route_turn WHERE route=?',(body['id'],))
                 sql('DELETE FROM keyinfo WHERE route=?',(body['id'],))
@@ -908,6 +999,12 @@ async def chat(r:Request):
                 res=await http.send(req,stream=True)
             status=res.status_code
             observe(route['id'],'Chat',status,res.headers)
+            if status==200:
+                quotas.success(route)
+            if p=='Groq':
+                quotas.record(route,quota.groq(res.headers))
+            elif p=='OpenRouter' and status in (200,429):
+                schedule_sync(route,key)
             if status!=200:
                 log(status)
                 if status in (401,403):
@@ -917,7 +1014,7 @@ async def chat(r:Request):
                     continue
                 if status in (402,408,429) or status>=500:
                     rate_limited |= status==429
-                    cooldown(p,status,res.headers.get('retry-after'),route['project'],route['id'])
+                    cooldown(p,status,await quota.retry_hint(p,res),route['project'],route['id'])
                     continue
                 raise HTTPException(status if status>=400 else 502,'Permintaan ditolak oleh '+p)
             headers={'X-Supergate-Provider':p}

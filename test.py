@@ -47,7 +47,7 @@ print('OK')
 c.headers.pop('Authorization',None)
 for i in [1,2]:
     assert c.post('/admin/pool',json=dict(id=i,tier='free' if i==1 else 'paid',coding=True,rpd=3,rpm=0)).is_success
-assert c.get('/admin').json()['budgets']['Groq']['wait']>0
+assert c.get('/admin').json()['routes'][0]['quota_wait']>0
 key=c.post('/admin/clients',json=dict(name='pool',quota=50)).json()['key']
 def ask(model='pool'):
     c.headers['Authorization']='Bearer '+key
@@ -62,12 +62,14 @@ with patch.object(httpx.AsyncClient,'send',mock):
     assert app.budgets()['OpenAI']['used']==3
     assert app.budgets()['OpenAI']['tpm']==10
     app.sql("UPDATE budgets SET day='2020-01-01',until_ts=0")
+    app.sql("UPDATE quota_history SET resume=0")
     assert ask().status_code==200
     assert app.budgets()['Groq']['wait']>0
     assert app.budgets()['OpenAI']['used']==1
     app.sql('UPDATE budgets SET rpm=1')
     assert ask().status_code==429
 print('Pool OK')
+app.sql('UPDATE quota_history SET resume=0')
 app.sql('UPDATE budgets SET rpm=0,until_ts=0,used=0')
 app.sql("UPDATE members SET tier='free'")
 app.sql("UPDATE policy SET strategy='round'")
@@ -160,6 +162,9 @@ print('Project failover OK')
 # remain in today's total. Exercise routing and the dashboard together.
 app.sql('UPDATE gemini_wait SET until_ts=0')
 c.headers.pop('Authorization',None)
+auto=c.get('/admin').json()['budgets']['Gemini']
+assert auto['mode']=='auto' and auto['rpd']==0 and auto['pool']['unknown']==2
+assert c.post('/admin/pool',json=dict(id=3,tier='free',coding=True,mode='manual',rpd=100,rpm=0)).is_success
 dashboard=c.get('/admin').json()['budgets']['Gemini']
 assert dashboard['combined']['rpd']==dashboard['pool']['rpd']==200
 assert dashboard['combined']['used']==dashboard['used']
