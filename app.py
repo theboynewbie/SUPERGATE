@@ -119,6 +119,38 @@ sql("""CREATE TABLE IF NOT EXISTS keyinfo(
  route INTEGER PRIMARY KEY, preferred INTEGER DEFAULT 0, calls INTEGER DEFAULT 0,
  successes INTEGER DEFAULT 0, total_tokens INTEGER DEFAULT 0, blocked INTEGER DEFAULT 0)""")
 
+# Google quotas are shared by keys within a project. Unknown projects stay conservative.
+sql("CREATE TABLE IF NOT EXISTS gemini_routes(route INTEGER PRIMARY KEY, project TEXT NOT NULL)")
+sql("CREATE TABLE IF NOT EXISTS gemini_wait(project TEXT PRIMARY KEY, until_ts INTEGER NOT NULL)")
+
+def project_number(value):
+    if not isinstance(value,str) or (value and not (
+            value.isascii() and value.isdigit() and 1<=len(value)<=20 and not value.startswith('0'))):
+        raise HTTPException(400,'Isi nomor proyek Google Cloud dengan angka atau kosongkan.')
+    return value
+
+def current_project(rid):
+    row=sql('SELECT project FROM gemini_routes WHERE route=?',(rid,)).fetchone()
+    return row[0] if row else ''
+
+def project_wait(p,project):
+    if p!='Gemini':
+        return 0
+    return sql("""SELECT max(0,coalesce(max(until_ts),0)-unixepoch()) FROM gemini_wait
+                  WHERE project=? OR ?=''""",(project,project)).fetchone()[0]
+
+def assign_project(rid,project):
+    row=sql("SELECT secret FROM routes WHERE provider='Gemini' AND id=?",(rid,)).fetchone()
+    if not row:
+        raise HTTPException(404,'Rute Gemini tidak ditemukan')
+    key=vault.decrypt(row[0])
+    ids=[r['id'] for r in sql("SELECT id,secret FROM routes WHERE provider='Gemini'")
+         if secrets.compare_digest(key,vault.decrypt(r['secret']))]
+    if any(current_project(i)!=project and project_wait('Gemini',current_project(i)) for i in ids):
+        raise HTTPException(409,'Tunggu jeda berakhir sebelum mengubah proyek.')
+    for i in ids:
+        sql('INSERT OR REPLACE INTO gemini_routes VALUES(?,?)',(i,project))
+
 def detect(k):
     for prefix,p in [('AIza','Gemini'),('AQ.','Gemini'),('gsk_','Groq'),('sk-or-','OpenRouter')]:
         if k.startswith(prefix):
@@ -149,11 +181,12 @@ async def quick_setup(b):
         raise HTTPException(400,'Key tidak dikenali. Pilih provider atau gunakan pengaturan manual.')
     if detect(k) and detect(k)!=p:
         raise HTTPException(400,'Awalan key tidak sesuai dengan provider.')
+    project=project_number(b.get('project',current_project(rid))) if p=='Gemini' else ''
     if rid is None:
         for row in sql('SELECT id,secret FROM routes WHERE provider=?',(p,)):
             if secrets.compare_digest(vault.decrypt(row['secret']),k.encode()):
                 raise HTTPException(409,f"Sudah ada sebagai #{row['id']}. Gunakan Atur otomatis pada key itu.")
-    if not available(budgets()[p]):
+    if not available(budgets()[p]) or project_wait(p,project):
         raise HTTPException(429,'Provider sedang dijeda atau batas lokal tercapai.')
     catalog=(await discover(dict(provider=p,secret=k)))['models']
     if p=='Gemini':
@@ -168,7 +201,7 @@ async def quick_setup(b):
           'parameters':{'type':'object','properties':{}}}}
     async with httpx.AsyncClient(timeout=35,trust_env=False) as http:
         for m in options[:3]:
-            if not available(budgets()[p]):
+            if not available(budgets()[p]) or project_wait(p,project):
                 raise HTTPException(429,'Batas lokal tercapai.')
             attempt=use_attempt(p)
             try:
@@ -179,7 +212,7 @@ async def quick_setup(b):
             except httpx.HTTPError:
                 raise HTTPException(502,'Koneksi gagal. Coba lagi nanti.')
             if res.status_code==429:
-                cooldown(p,429,res.headers.get('retry-after'))
+                cooldown(p,429,res.headers.get('retry-after'),project)
                 raise HTTPException(429,'Provider membatasi permintaan. Tunggu cooldown dan cek kuota proyek.')
             if res.status_code in (401,403):
                 raise HTTPException(403,'Kunci ditolak atau tidak punya izin chat.')
@@ -206,6 +239,8 @@ async def quick_setup(b):
                 sql("UPDATE budgets SET rpd=100 WHERE provider=? AND rpd=0",(p,))
                 sql('INSERT OR IGNORE INTO keyinfo(route) VALUES(?)',(rid,))
                 sql('UPDATE keyinfo SET blocked=0 WHERE route=?',(rid,))
+                if p=='Gemini':
+                    assign_project(rid,project)
                 observe(rid,'Tes',200,res.headers)
                 sql('COMMIT')
             except Exception:
@@ -226,12 +261,19 @@ def budgets():
         FROM budgets b LEFT JOIN traffic t ON b.provider=t.provider AND t.ts>unixepoch()-60
         GROUP BY b.provider""")}
 
-def routes_list():
-    return rows("""SELECT id,provider,model,active,coalesce(tier,'off') tier,coalesce(coding,0) coding,
+def routes_list(rid=None):
+    query="""SELECT id,provider,model,active,coalesce(tier,'off') tier,coalesce(coding,0) coding,
             coalesce(preferred,0) preferred,coalesce(calls,0) calls,coalesce(successes,0) successes,
-            coalesce(total_tokens,0) total_tokens,coalesce(blocked,0) blocked
+            coalesce(total_tokens,0) total_tokens,coalesce(blocked,0) blocked,
+            coalesce(g.project,'') project,
+            CASE WHEN provider='Gemini' THEN max(0,coalesce(w.until_ts,
+            CASE WHEN g.project IS NULL OR g.project='' THEN (SELECT max(until_ts) FROM gemini_wait) END,0)-unixepoch())
+            ELSE 0 END project_wait
             FROM routes LEFT JOIN members ON id=members.route LEFT JOIN keyinfo ON id=keyinfo.route
-            ORDER BY preferred DESC,id""")
+            LEFT JOIN gemini_routes g ON g.route=id LEFT JOIN gemini_wait w ON w.project=g.project"""
+    if rid is None:
+        return rows(query+' ORDER BY preferred DESC,id')
+    return list(map(dict,sql(query+' WHERE id=?',(rid,))))
 
 def configure(b):
     if 'strategy' in b:
@@ -269,7 +311,7 @@ def candidates(model,session):
     choices=[x for x in routes_list() if allowed(x,model,cfg)]
     if not choices:
         raise HTTPException(404,'Tidak ada rute yang diizinkan. Cek mode gratis dan keanggotaan pool.')
-    choices=[x for x in choices if available(budget[x['provider']])]
+    choices=[x for x in choices if not x['project_wait'] and available(budget[x['provider']])]
     if not choices:
         raise HTTPException(429,'Semua rute sedang jeda atau mencapai batas lokal')
     if model in ('pool','coding'):
@@ -295,21 +337,26 @@ def candidates(model,session):
     return choices
 
 def reserve(x,model):
-    current=next((v for v in routes_list() if v['id']==x['id']),None)
+    current=next(iter(routes_list(x['id'])),None)
     p=x['provider']
-    if not current or not allowed(current,model,policy()) or not available(budgets()[p]):
+    if not current or current["project_wait"] or current["project"]!=x["project"] or not allowed(current,model,policy()) or not available(budgets()[p]):
         return None
     if model in ('pool','coding'):
         sql('INSERT OR REPLACE INTO turns VALUES(?,?)',(model,p))
     return use_attempt(p)
 
-def cooldown(p,status,retry):
+def cooldown(p,status,retry,project=""):
     delay={402:3600,429:60}.get(status,15)
     if retry:
         try:
             delay=int(retry) if retry.isdecimal() else int(parsedate_to_datetime(retry).timestamp()-time.time())+1
         except (ValueError,TypeError,OverflowError):
             pass
+    if p=='Gemini' and status==429 and project:
+        sql('''INSERT INTO gemini_wait VALUES(?,unixepoch()+?)
+               ON CONFLICT(project) DO UPDATE SET until_ts=max(until_ts,excluded.until_ts)''',
+            (project,max(1,min(31536000,delay))))
+        return
     sql('UPDATE budgets SET until_ts=max(until_ts,unixepoch()+?) WHERE provider=?',(max(1,min(31536000,delay)),p))
 
 
@@ -349,6 +396,11 @@ async def dashboard(auth=Depends(guard)):
 
 @app.post('/admin/{kind}')
 async def change(kind:str, body:dict, auth=Depends(guard)):
+    if kind=='project':
+        if type(body.get('id'))!=int:
+            raise HTTPException(400)
+        assign_project(body['id'],project_number(body.get('project')))
+        return {'ok':True}
     if kind=='quick':
         async with setup_lock:
             try:
@@ -383,6 +435,7 @@ async def change(kind:str, body:dict, auth=Depends(guard)):
     if isinstance(body.get('id'),int):
         if body.get('delete') is True:
             if kind=='routes':
+                sql('DELETE FROM gemini_routes WHERE route=?',(body['id'],))
                 sql('DELETE FROM keyinfo WHERE route=?',(body['id'],))
                 sql('DELETE FROM members WHERE route=?',(body['id'],))
                 sql('DELETE FROM checks WHERE route=?',(body['id'],))
@@ -479,6 +532,7 @@ async def chat(r:Request):
                day=date('now') WHERE id=? AND active=1 AND (day IS NOT date('now') OR used<quota)""",(c['id'],)).rowcount:
         raise HTTPException(429,'Kuota harian habis atau kunci dinonaktifkan')
     sql("DELETE FROM events WHERE ts < datetime('now','-30 days')")
+    rate_limited=False
     for route in routes:
         p=route['provider']
         attempt=reserve(route,model)
@@ -512,7 +566,8 @@ async def chat(r:Request):
                 if status==404 and model in ('auto','pool','coding'):
                     continue
                 if status in (402,408,429) or status>=500:
-                    cooldown(p,status,res.headers.get('retry-after'))
+                    rate_limited |= status==429
+                    cooldown(p,status,res.headers.get('retry-after'),route['project'])
                     continue
                 raise HTTPException(status if status>=400 else 502,'Permintaan ditolak oleh '+p)
             headers={'X-Supergate-Provider':p}
@@ -550,4 +605,6 @@ async def chat(r:Request):
         finally:
             if not streaming:
                 await http.aclose()
+    if rate_limited:
+        raise HTTPException(429,'Kuota provider tercapai dan tidak ada cadangan siap.')
     raise HTTPException(503,'Semua rute sedang tidak tersedia')

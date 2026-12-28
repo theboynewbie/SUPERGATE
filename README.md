@@ -1,10 +1,18 @@
-# Supergate 3.0
+# Supergate 3.1
 
 Gateway AI self-hosted untuk OpenCode dengan dashboard Bahasa Indonesia, kuota gabungan, failover dan streaming.
 
+## Failover Gemini per proyek
+
+Di Provider, pilih tombol Proyek di setiap key Gemini. Masukkan **Project number** berupa angka dari Google Cloud Console, bukan API key, nama, atau Project ID. Gunakan nomor yang benar dan sama untuk seluruh key satu proyek. Nomor ini ditentukan admin dan tidak diverifikasi otomatis. Untuk impor massal, tempel key satu proyek per batch. Gunakan hanya proyek dengan alokasi independen yang diizinkan oleh Google.
+
+Jika HTTP 429 diterima sebelum streaming, permintaan yang sama langsung mencoba rute lain yang cocok tanpa menunggu Retry-After. Misalnya bila key 1 dan 2 satu proyek, key 3 proyek independen, urutannya adalah 1 lalu 3. Respons yang sudah mulai dikirim tidak diulang. Tidak ada jaminan latensi nol. Bila key pemicu belum memiliki nomor proyek, semua key Gemini dijeda. Nomor lama kosong secara default. Saat semua pilihan terkena limit, klien menerima HTTP 429. Jeda tersimpan di SQLite.
+
+Batas harian dan RPM lokal di Kuota pool tetap berlaku untuk seluruh Gemini. Mencapai batas lokal provider menghentikan semua rute Gemini meskipun ada proyek berbeda. Biaya kuota aplikasi dihitung sekali per permintaan klien.
+
 ## Tambah cepat
 
-Untuk upgrade dari v2.1, cadangkan volume data saat stack berhenti, pertahankan ADMIN_TOKEN, MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.0 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
+Untuk upgrade dari v2.1 atau v3.0, cadangkan volume data saat stack berhenti, pertahankan ADMIN_TOKEN, MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.1 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
 
 1. Gunakan proyek Gemini Developer API yang sudah dipastikan berada di Free Tier melalui [AI Studio](https://aistudio.google.com/api-keys). Jangan kirim key ke chat atau masukkan ke Git.
 2. Buka Provider → Tambah cepat. Tempel satu atau beberapa API key, satu per baris. Alternatif untuk Gemini lama, pilih Atur otomatis pada kartu kuncinya. Periksa paket gratis dan konfirmasikan, lalu klik Tes & simpan.
@@ -12,7 +20,7 @@ Untuk upgrade dari v2.1, cadangkan volume data saat stack berhenti, pertahankan 
 4. Tes mengirim pesan singkat untuk memanggil tool ping. Hanya rute yang merespons yang disimpan. Respons teks mengaktifkan auto dan pool. Panggilan ping yang berhasil juga mengaktifkan coding. Atur otomatis mengganti model rute lama jika lolos. Tes memakai kuota dan dapat dikenai biaya bila billing aktif. Gateway tidak dapat memastikan paket atau harga akun.
 5. Gunakan kunci aplikasi sg_ yang sudah ada untuk Playground atau OpenCode. Kunci baru dibuat di Kunci API. Kunci provider tidak digunakan langsung pada klien.
 
-Batas lokal default Tambah cepat adalah 100 percobaan sehari per provider bila belum ada batas, termasuk hingga tiga tes per key. Sesuaikan di Kuota pool. Kunci utama yang menerima HTTP 401/403 diblokir dan gateway melanjutkan ke rute berikutnya yang sesuai. Tes katalog memeriksa akses daftar model saja. Pada 429 semua kunci provider dijeda bersama, termasuk kunci dari proyek lain. [Google menerapkan batas per proyek](https://ai.google.dev/gemini-api/docs/rate-limits). Banyak kunci dari proyek yang sama tidak menambah jatah. Periksa [harga](https://ai.google.dev/gemini-api/docs/pricing) dan ketersediaan di akun sendiri.
+Batas lokal default Tambah cepat adalah 100 percobaan sehari per provider bila belum ada batas, termasuk hingga tiga tes per key. Sesuaikan di Kuota pool. Kunci utama yang menerima HTTP 401/403 diblokir dan gateway melanjutkan ke rute berikutnya yang sesuai. Tes katalog memeriksa akses daftar model saja. Pada 429 Gemini dengan nomor proyek yang diketahui, jeda berlaku pada semua kunci dari proyek tersebut serta kunci tanpa nomor. [Google menerapkan batas per proyek](https://ai.google.dev/gemini-api/docs/rate-limits). Banyak kunci dari proyek yang sama tidak menambah jatah. Periksa [harga](https://ai.google.dev/gemini-api/docs/pricing) dan ketersediaan di akun sendiri.
 
 Statistik kartu menghitung permintaan chat sejak pembaruan per rute, tanpa tes pengaturan. Untuk kompatibilitas tool Gemini, hingga 512 metadata thought_signature dipertahankan dalam memori dan dapat dipakai lagi selama satu jam untuk kunci aplikasi, ID tool dan model yang sama. Restart menghapus cache ini.
 
@@ -38,15 +46,15 @@ Jalankan di server Docker yang dikelola Portainer.
 ```bash
 git clone https://github.com/theboynewbie/SUPERGATE.git
 cd SUPERGATE
-docker build -t supergate:3.0 .
+docker build -t supergate:3.1 .
 ```
 
 Lanjutkan ke langkah 3 dengan file portainer.yml dari repo ini. Langkah 1 dan 2 adalah alternatif jika kamu memakai paket ZIP terpisah.
 
 ## Portainer Docker Standalone
 
-1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.0. Unggah supergate-v3-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v3-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.12-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
-2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.0 .
+1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.1. Unggah supergate-v31-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v31-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.12-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
+2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.1 .
 3. Di environment yang sama pilih Stacks → Add stack → Upload. Nama supergate. Unggah portainer.yml. Matikan opsi menarik image terbaru jika ada.
 4. Tambahkan ADMIN_TOKEN dan MASTER_KEY di Environment variables. Jalankan openssl rand -hex 32 dua kali untuk memperoleh dua nilai berbeda. Simpan aman, termasuk saat backup. Admin Portainer bisa melihat variabel ini. MASTER_KEY harus tetap sama agar kunci provider bisa didekripsi. ADMIN_TOKEN bisa diganti dengan redeploy.
 5. Klik Deploy the stack. Tunggu status healthy. Dari laptop jalankan ssh -N -L 4010:127.0.0.1:4010 user@IP_SERVER dan biarkan aktif. Buka http://127.0.0.1:4010 dan gunakan ADMIN_TOKEN. Untuk akses jaringan privat, BIND_IP dapat diisi IP VPN server. Pakai HTTPS untuk akses di luar tunnel. Hindari akses publik langsung. Untuk reverse proxy pada host, teruskan ke 127.0.0.1:4010 dan matikan buffering SSE.
@@ -81,7 +89,7 @@ volumes:
 Isi variabel DB_FILE dengan nama file .db lama di volume tersebut, tanpa /data/. Jangan jalankan kedua stack bersamaan. Kunci aplikasi lama tetap bisa digunakan dengan database yang sama. Kunci baru berawalan sg_. Jika aplikasi membaca header provider, gunakan X-Supergate-Provider.
 
 ## Upgrade dari Supergate 1.0 atau 2.0
-Build image supergate:3.0. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.0 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
+Build image supergate:3.1. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.1 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
 
 ## Memakai pool di OpenCode
 1. Di Provider tambahkan rute. Di Kuota pool → Atur pilih status tarif sesuai akun, isi batas percobaan harian dan RPM. Centang coding hanya untuk model yang sudah diuji dengan tool calling. Rute manual awalnya di luar pool.

@@ -109,7 +109,37 @@ with patch.object(httpx.AsyncClient,'send',gemini):
     assert a not in c.get('/admin').text and b not in c.get('/admin').text
     assert ask('coding').is_success and calls==[a,b]
     limit=True
-    assert ask('pool').status_code==503 and calls==[a,b,b]
+    assert ask('pool').status_code==429 and calls==[a,b,b]
     assert ask('auto').status_code==429 and calls==[a,b,b]
     assert app.budgets()['Gemini']['used']==5
 print('Gemini quick setup OK')
+
+# A and B share a project, C is independent. A 120s cooldown must not hold the client.
+c.headers['Authorization']=admin
+app.sql("UPDATE budgets SET until_ts=0 WHERE provider='Gemini'")
+app.sql('UPDATE keyinfo SET blocked=0')
+third='AIza-test-third'
+with patch.object(httpx.AsyncClient,'send',gemini):
+    assert c.post('/admin/quick',json=dict(secret=third,project='222222222222',confirmed=True)).is_success
+for i in [3,4]:
+    assert c.post('/admin/project',json=dict(id=i,project='111111111111')).is_success
+assert c.post('/admin/project',json=dict(id=4,project='xxx')).status_code==400
+calls.clear()
+async def failover(self,req,**kw):
+    k=req.headers['Authorization'][7:]
+    calls.append(k)
+    if k!=third:
+        return httpx.Response(429,headers={'Retry-After':'120'})
+    return httpx.Response(200,json={'choices':[]})
+with patch.object(httpx.AsyncClient,'send',failover):
+    before=app.sql('SELECT used FROM clients WHERE id=2').fetchone()[0]
+    assert ask('coding').status_code==200 and calls==[a,third]
+    assert app.sql('SELECT used FROM clients WHERE id=2').fetchone()[0]==before+1
+    assert app.project_wait('Gemini','111111111111')>100
+    assert app.project_wait('Gemini','')>100
+    assert ask('auto').status_code==200 and calls==[a,third,third]
+    c.headers['Authorization']=admin
+    assert c.post('/admin/project',json=dict(id=3,project='333333333333')).status_code==409
+    app.sql('UPDATE gemini_wait SET until_ts=0')
+    assert ask('pool').status_code==200 and calls[-2:]==[a,third]
+print('Project failover OK')
