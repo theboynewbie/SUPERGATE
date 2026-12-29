@@ -954,6 +954,106 @@ def tokens(data):
     except (ValueError,TypeError,KeyError,OverflowError):
         return 0
 
+class UpstreamPayloadError(Exception):
+    """A rejected or broken upstream response, including an HTTP 200 error."""
+    def __init__(self, status=502):
+        self.status = status
+        super().__init__('Invalid upstream response')
+
+
+def completion_payload(raw):
+    try:
+        obj = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        raise UpstreamPayloadError() from None
+    if not isinstance(obj, dict):
+        raise UpstreamPayloadError()
+    if obj.get('error'):
+        error = obj['error']
+        code = (error.get('code') or error.get('type') or error.get('status')) if isinstance(error, dict) else None
+        if type(code) is int and 400 <= code <= 599:
+            raise UpstreamPayloadError(code)
+        if isinstance(code, str):
+            if len(code)==3 and code.isascii() and code.isdecimal() and 400<=int(code)<=599:
+                raise UpstreamPayloadError(int(code))
+            status = {'invalid_api_key': 401, 'unauthorized': 401, 'api_key_revoked': 401,
+                      'insufficient_scope': 403, 'model_api_terms_required': 403,
+                      'rate_limit_exceeded': 429, 'rate_limit_error': 429, 'insufficient_quota': 429,
+                      'resource_exhausted': 429, 'invalid_request_error': 400,
+                      'content_policy_violation': 422}.get(code.lower(), 502)
+            raise UpstreamPayloadError(status)
+        raise UpstreamPayloadError()
+    # Usage-only chunks are valid; malformed or unrelated JSON is not.
+    if 'choices' in obj:
+        if not isinstance(obj['choices'], list) or any(not isinstance(choice, dict) for choice in obj['choices']):
+            raise UpstreamPayloadError()
+    elif not isinstance(obj.get('usage'), dict):
+        raise UpstreamPayloadError()
+    return obj
+
+
+async def sse_events(response):
+    """Read complete SSE events without splitting multiline JSON data."""
+    lines, size = [], 0
+    async for line in response.aiter_lines():
+        size += len(line) + 1
+        if size > 1024 * 1024:
+            raise UpstreamPayloadError()
+        lines.append(line)
+        if not line:
+            yield lines
+            lines, size = [], 0
+    # SSE requires a blank line to finish dispatching an event. An unfinished
+    # data event at EOF must not be reported as a successful completion.
+    if any(line.startswith('data:') or line.startswith('event:') for line in lines):
+        raise UpstreamPayloadError()
+
+
+def inspect_sse(lines):
+    data = '\n'.join(line[5:].removeprefix(' ') for line in lines if line.startswith('data:'))
+    if not data:
+        if any(line.startswith('event:') and line[6:].strip() == 'error' for line in lines):
+            raise UpstreamPayloadError()
+        return None, None, False
+    if data.strip() == '[DONE]':
+        return data, None, True
+    obj = completion_payload(data)
+    # Delay committing the client stream for role/usage-only metadata. A real
+    # token, tool call, or finish reason is the safe boundary for failover.
+    meaningful = False
+    for choice in obj.get('choices', []):
+        if not isinstance(choice, dict):
+            raise UpstreamPayloadError()
+        delta = choice.get('delta') or choice.get('message') or {}
+        if not isinstance(delta, dict):
+            raise UpstreamPayloadError()
+        meaningful |= bool(choice.get('finish_reason') or choice.get('text') or
+                           any(value for name, value in delta.items() if name != 'role'))
+    return data, obj, meaningful
+
+
+async def prepare_sse(response):
+    events = sse_events(response)
+    pending, size, ready = [], 0, False
+    try:
+        async with asyncio.timeout(90):
+            async for lines in events:
+                data, obj, meaningful = inspect_sse(lines)
+                pending.append((lines, data, obj))
+                size += sum(len(line) + 1 for line in lines)
+                if size > 1024 * 1024:
+                    raise UpstreamPayloadError()
+                if meaningful:
+                    ready = True
+                    return events, pending
+    except TimeoutError:
+        raise UpstreamPayloadError() from None
+    finally:
+        if not ready:
+            await events.aclose()
+    raise UpstreamPayloadError()
+
+
 @app.post('/v1/chat/completions')
 async def chat(r:Request):
     c=client(r)
@@ -994,6 +1094,7 @@ async def chat(r:Request):
                 (c['name'],p,status,int((time.monotonic()-start)*1000),n))
         http=httpx.AsyncClient(timeout=90,trust_env=False)
         streaming=False
+        res=None
         try:
             scope=(c['id'],route['model'])
             payload=gemini_body(scope,body) if p=='Gemini' else body
@@ -1008,8 +1109,6 @@ async def chat(r:Request):
                 res=await http.send(req,stream=True)
             status=res.status_code
             observe(route['id'],'Chat',status,res.headers)
-            if status==200:
-                quotas.success(route)
             if p=='Groq':
                 quotas.record(route,quota.groq(res.headers))
             elif p=='OpenRouter' and status in (200,429):
@@ -1027,25 +1126,52 @@ async def chat(r:Request):
                     continue
                 raise HTTPException(status if status>=400 else 502,'Permintaan ditolak oleh '+p)
             headers={'X-Supergate-Provider':p}
-            if body.get('stream') and 'text/event-stream' in res.headers.get('content-type',''):
+            if body.get('stream') and 'text/event-stream' in res.headers.get('content-type','').lower():
+                events, pending = await prepare_sse(res)
                 async def stream():
                     indices={}
-                    n,code=0,499
+                    n,code,finished=0,499,False
+                    async def emit_events():
+                        for event in pending:
+                            yield event
+                        async for lines in events:
+                            data,obj,_ = inspect_sse(lines)
+                            yield lines,data,obj
                     try:
-                        async for line in res.aiter_lines():
-                            if line.startswith('data:'):
-                                if p=='Gemini' and 'tool_calls' in line:
-                                    remember(scope,line[5:],indices)
-                                n=tokens(line[5:]) or n
-                            yield line+'\n'
+                        async for lines,data,obj in emit_events():
+                            if data is not None:
+                                if obj is not None:
+                                    if p=='Gemini' and 'tool_calls' in data:
+                                        remember(scope,data,indices)
+                                    n=tokens(data) or n
+                                    if any(isinstance(choice,dict) and choice.get('finish_reason')
+                                           for choice in obj.get('choices',[])):
+                                        finished=True
+                                elif data.strip()=='[DONE]':
+                                    finished=True
+                            yield '\n'.join(lines)+'\n'
+                            if data is not None and data.strip()=='[DONE]':
+                                break
+                        if not finished:
+                            raise UpstreamPayloadError()
                         code=200
-                    except httpx.HTTPError:
-                        code=502
-                        raise
+                        quotas.success(route)
+                    except (httpx.HTTPError, UpstreamPayloadError) as exc:
+                        code=exc.status if isinstance(exc,UpstreamPayloadError) else 502
+                        if code in (401,403):
+                            sql('UPDATE keyinfo SET blocked=1 WHERE route=?',(route['id'],))
+                        elif code in (402,408,429) or code>=500:
+                            cooldown(p,code,res.headers.get('retry-after'),route['project'],route['id'])
+                        # Once any answer is sent, never replay the request.
+                        # Report failure without exposing provider error text.
+                        yield 'data: '+json.dumps({'error':{'message':'Aliran respons provider terputus.',
+                                      'type':'upstream_stream_error','code':code}})+'\n\n'
                     finally:
                         if code!=200:
                             observe(route['id'],'Chat',code,res.headers)
                         log(code,n)
+                        await events.aclose()
+                        await res.aclose()
                         await http.aclose()
                 streaming=True
                 return StreamingResponse(stream(),media_type='text/event-stream',headers=headers)
@@ -1054,30 +1180,39 @@ async def chat(r:Request):
                 try:
                     pk.check_coarena(res)
                 except HTTPException as exc:
-                    observe(route['id'],'Chat',exc.status_code,res.headers)
-                    log(exc.status_code)
-                    if exc.status_code==403:
-                        sql('UPDATE keyinfo SET blocked=1 WHERE route=?',(route['id'],))
-                    else:
-                        cooldown(p,502,None,rid=route['id'])
-                    continue
+                    raise UpstreamPayloadError(exc.status_code) from None
+            completion_payload(data)
+            if body.get('stream'):
+                # The client asked for SSE; a plain JSON completion cannot be
+                # passed off as a successful stream. Try a compatible route.
+                raise UpstreamPayloadError()
             if p=='Gemini':
                 remember(scope,data,{})
-            try:
-                if not isinstance(json.loads(data),dict):
-                    raise ValueError
-            except (ValueError,RecursionError):
-                log(502)
-                observe(route['id'],'Chat',502)
-                raise HTTPException(502,f'Respons {p} tidak berformat JSON (HTTP {status}).')
+            quotas.success(route)
             log(200,tokens(data))
             return Response(data,media_type='application/json',headers=headers)
+        except UpstreamPayloadError as exc:
+            status=exc.status
+            observe(route['id'],'Chat',status,res.headers)
+            log(status)
+            if status in (401,403):
+                sql('UPDATE keyinfo SET blocked=1 WHERE route=?',(route['id'],))
+            elif status in (402,408,429) or status>=500:
+                rate_limited |= status==429
+                cooldown(p,status,res.headers.get('retry-after'),route['project'],route['id'])
+            elif status==404 and model in ('auto','pool','coding'):
+                pass
+            else:
+                raise HTTPException(status,'Permintaan ditolak oleh '+p) from None
+
         except httpx.HTTPError:
             observe(route['id'],'Chat',502)
             cooldown(p,502,None,route['project'],route['id'])
             log(502)
         finally:
             if not streaming:
+                if res is not None:
+                    await res.aclose()
                 await http.aclose()
     if rate_limited:
         raise HTTPException(429,'Kuota provider tercapai dan tidak ada cadangan siap.')

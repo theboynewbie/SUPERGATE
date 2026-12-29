@@ -1,4 +1,4 @@
-# Supergate 3.4.1
+# Supergate 3.4.2
 
 Gateway AI self-hosted untuk OpenCode dengan dashboard Bahasa Indonesia, kuota gabungan, failover dan streaming.
 
@@ -25,7 +25,7 @@ Di **Kuota pool → Strategi**, pilih **Bergiliran** untuk membagi permintaan di
 
 Untuk CoArena dan provider lain tanpa pengelompokan khusus, setiap rute memiliki jeda sendiri. Jika beberapa kunci berbagi satu akun, isi **Kuota pool → Atur → Label akun** dengan nilai yang sama agar 429 dan 402 menjeda kelompok tersebut. Gemini tetap memakai nomor proyek. Groq dan OpenRouter tetap memakai kelompok kuota bersama secara bawaan. Beri label berbeda hanya untuk akun independen. Batas manual lokal tetap berlaku bersama sesuai pengaturan provider.
 
-Sebelum streaming dimulai, timeout, 408 atau 5xx menjeda rute yang gagal. Respons 401/403 memblokir kunci yang ditolak. Gateway mencoba rute berikutnya yang tersedia untuk permintaan yang sama. Respons yang sudah dialirkan tidak diulang. Jalankan `python test_rotation.py` untuk simulasi tanpa key asli.
+Sebelum streaming dimulai, timeout, 408 atau 5xx menjeda rute yang gagal. Respons 401/403 memblokir kunci yang ditolak. Gateway mencoba rute berikutnya yang tersedia untuk permintaan yang sama. Mulai 3.4.2, HTTP 200 dengan JSON error, respons rusak, dan streaming yang putus sebelum jawaban atau tool call pertama juga mencoba rute cadangan. Metadata role dan heartbeat ditahan sampai ada hasil yang dapat diteruskan. Setelah jawaban mulai dialirkan, permintaan tidak diulang; jika terputus, klien menerima SSE error dan percobaan dicatat gagal. Jalankan `python test_rotation.py` dan `python test_failover_payloads.py` untuk simulasi tanpa key asli.
 
 ### CoArena
 
@@ -47,7 +47,7 @@ Jika dashboard melaporkan HTML, periksa path, status HTTP, waktu dan Ray ID (jik
 
 Di **Provider → Pilih model**, pilih `gemini-helium`, centang **Chat saja**, periksa tarif akun dan klik **Tes & gunakan**. Pilihan akan menampilkan **Gemini native**. Tes ini mengirim satu permintaan generasi. Memeriksa status tes tidak mengirim ulang pesan. Bila tes berhasil, pilih ID model yang sama di **Playground** untuk mencoba rute tersebut. Tes chat saja menonaktifkan rute itu untuk alias `coding`. Untuk menguji tool, ulangi tes tanpa centang **Chat saja**.
 
-Supergate 3.4.1 memakai API Google `streamGenerateContent` untuk tes chat saja dan permintaan teks sederhana non-streaming ke `gemini-helium` dan `gemini-4-helium`. Supergate menggabungkan potongan jawaban menjadi satu respons Chat Completions. Untuk `gemini-helium`, jalur ini memakai tingkat penalaran `minimal` agar respons lebih cepat. Permintaan streaming dari klien, tool, pesan sistem, multimodal dan opsi tambahan tetap memakai endpoint kompatibel OpenAI. Keberhasilan tes teks hanya memastikan akses ke jalur teks tersebut.
+Sejak Supergate 3.4.1, gateway memakai API Google `streamGenerateContent` untuk tes chat saja dan permintaan teks sederhana non-streaming ke `gemini-helium` dan `gemini-4-helium`. Supergate menggabungkan potongan jawaban menjadi satu respons Chat Completions. Untuk `gemini-helium`, jalur ini memakai tingkat penalaran `minimal` agar respons lebih cepat. Permintaan streaming dari klien, tool, pesan sistem, multimodal dan opsi tambahan tetap memakai endpoint kompatibel OpenAI. Keberhasilan tes teks hanya memastikan akses ke jalur teks tersebut.
 
 Saat tes berjalan, perhatikan tahap dan durasi di dialog. Katalog memiliki batas waktu 12 detik per operasi jaringan. Untuk tes chat, batas koneksi 10 detik dan batas tunggu data 90 detik per pembacaan. Jika koneksi gagal, periksa DNS dan akses HTTPS keluar dari container ke `generativelanguage.googleapis.com`. Jika belum ada header respons atau aliran jawaban terhenti, catat pesan dan waktunya. Timeout saja tidak membuktikan kuota habis. Tes yang gagal tidak mengganti model. Permintaan yang sudah terkirim tetap bisa memakai kuota.
 
@@ -77,7 +77,7 @@ Pilih **Bergiliran** untuk merotasi key Gemini yang cocok, atau **Prioritas utam
 
 ## Tambah cepat Gemini, Groq dan OpenRouter
 
-Untuk upgrade dari v2.1, v3.0, v3.1 atau v3.2, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.4.1 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
+Untuk upgrade dari v2.1, v3.0, v3.1 atau v3.2, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.4.2 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
 
 1. Gunakan proyek Gemini Developer API yang sudah dipastikan berada di Free Tier melalui [AI Studio](https://aistudio.google.com/api-keys). Jangan kirim key ke chat atau masukkan ke Git.
 2. Buka Provider → Tambah cepat. Tempel satu atau beberapa API key, satu per baris. Alternatif untuk Gemini lama, pilih Atur otomatis pada kartu kuncinya. Periksa paket gratis dan konfirmasikan, lalu klik Tes & simpan.
@@ -111,15 +111,15 @@ Jalankan di server Docker yang dikelola Portainer.
 ```bash
 git clone https://github.com/theboynewbie/SUPERGATE.git
 cd SUPERGATE
-docker build -t supergate:3.4.1 .
+docker build -t supergate:3.4.2 .
 ```
 
 Lanjutkan ke langkah 3 dengan file portainer.yml dari repo ini. Langkah 1 dan 2 adalah alternatif jika kamu memakai paket ZIP terpisah.
 
 ## Portainer Docker Standalone
 
-1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.4.1. Unggah supergate-v341-amd64.tar.gz untuk Linux Intel/AMD 64-bit. Di ARM64 gunakan supergate-v341-build.tar.gz yang mengunduh paket dari PyPI. Keduanya memerlukan akses image python:3.12-slim. Dockerfile ada di root arsip. Ini arsip build, bukan berkas Import Image.
-2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.4.1 .
+1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.4.2. Jika memakai Upload, buat arsip build tar.gz dari sumber 3.4.2 dengan Dockerfile di root. Gunakan metode Git atau CLI di bawah jika lebih mudah. Build memerlukan akses image python:3.12-slim dan paket PyPI. Ini arsip build, bukan berkas Import Image.
+2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.4.2 .
 3. Di environment yang sama pilih Stacks → Add stack → Upload. Nama supergate. Unggah portainer.yml. Matikan opsi menarik image terbaru jika ada.
 4. Isi ADMIN_USERNAME, ADMIN_PASSWORD dan MASTER_KEY seperti pada bagian Portal admin.
 5. Klik Deploy the stack. Tunggu status healthy. Dari laptop jalankan ssh -N -L 4010:127.0.0.1:4010 user@IP_SERVER dan biarkan aktif. Buka http://127.0.0.1:4010 dan masuk dengan username serta password. Untuk akses jaringan privat, BIND_IP dapat diisi IP VPN server. Pakai HTTPS untuk akses di luar tunnel. Hindari akses publik langsung. Untuk reverse proxy pada host, teruskan ke 127.0.0.1:4010 dan matikan buffering SSE.
@@ -139,7 +139,7 @@ unset KEY
 - auto mengikuti strategi rotasi antar-kunci atau prioritas kunci utama lalu mencoba rute aktif lain pada HTTP 402, 408, 429, 5xx atau gangguan koneksi sebelum streaming. Model spesifik membatasi percobaan ke rute dengan ID model sama. Setiap aplikasi punya akses ke semua rute yang diizinkan secara global. Prompt bisa diterima beberapa provider dan dikenai biaya berulang. Tidak ada batas biaya.
 - Kuota dihitung per panggilan chat yang mendapat rute, termasuk kegagalan. Statistik mencatat tiap percobaan ke provider, menyimpan metadata selama 30 hari dengan pembersihan saat chat. Token bernilai 0 bila usage tidak tersedia, terutama untuk streaming. Prompt dan jawaban tidak ditulis ke database.
 - Untuk satu admin dan satu replika. Cadangkan volume supergate_data saat container berhenti dan simpan MASTER_KEY terpisah. Jangan hapus volume saat upgrade.
-- Untuk tes simulasi, instal requirements.txt di Python 3.12 dan jalankan python test.py. Tes memakai SQLite dalam memori.
+- Untuk tes simulasi, instal requirements.txt di Python 3.12 dan jalankan `python test.py`, `python test_rotation.py`, `python test_quota.py`, `python test_monitor.py` dan `python test_failover_payloads.py`. Tes memakai SQLite dalam memori dan provider simulasi.
 
 ## Hanya jika memindahkan data ke stack dengan nama berbeda
 Hentikan stack lama dan cadangkan volume datanya. Pertahankan MASTER_KEY dan kredensial admin. Untuk menggunakan volume lama pada stack baru, ganti bagian volumes paling bawah dengan konfigurasi berikut dan sesuaikan nama volume dengan yang tampil di Portainer.
@@ -154,7 +154,7 @@ volumes:
 Isi variabel DB_FILE dengan nama file .db lama di volume tersebut, tanpa /data/. Jangan jalankan kedua stack bersamaan. Kunci aplikasi lama tetap bisa digunakan dengan database yang sama. Kunci baru berawalan sg_. Jika aplikasi membaca header provider, gunakan X-Supergate-Provider.
 
 ## Upgrade dari Supergate 1.0 atau 2.0
-Build image supergate:3.4.1. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.4.1 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
+Build image supergate:3.4.2. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.4.2 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
 
 ## Kuota otomatis dan adaptif
 
