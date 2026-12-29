@@ -10,3 +10,4 @@ __pycache__/
 *.tar.gz
 *.zip
 preview.png
+google-monitoring.json

@@ -6,12 +6,16 @@ services:
     ports:
       - "${BIND_IP:-127.0.0.1}:4010:4010"
     environment:
+      GEMINI_MONITORING_PROJECTS: ${GEMINI_MONITORING_PROJECTS:-}
+      # Untuk kredensial yang di-mount dari host, aktifkan juga volume di bawah.
+      # GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/google-monitoring.json
       DB: /data/${DB_FILE:-supergate.db}
       ADMIN_USERNAME: "${ADMIN_USERNAME:-muis24}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-${ADMIN_TOKEN:-}}"
       MASTER_KEY: ${MASTER_KEY:?Isi MASTER_KEY}
     volumes:
       - data:/data
+      # - /opt/supergate/google-monitoring.json:/run/secrets/google-monitoring.json:ro
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]

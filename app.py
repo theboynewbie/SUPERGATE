@@ -3,6 +3,7 @@ from pathlib import Path
 from contextlib import nullcontext
 import provider_keys as pk
 import quota
+import gemini_monitor
 from gemini_text import supports_native, native_text
 import httpx
 from fastapi import FastAPI, Request, HTTPException, Depends
@@ -771,7 +772,7 @@ async def dashboard(auth=Depends(guard)):
                          local=b['used'],mode=b['mode'])
             if b['wait']:
                 b[name]['ready']=0
-    return dict(checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),quick=pk.QUICK,prefixes=pk.PREFIX,labels=pk.LABEL,routes=routes,budgets=limits,policy=cfg,
+    return dict(monitoring=gemini_monitor.dashboard(routes),checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),quick=pk.QUICK,prefixes=pk.PREFIX,labels=pk.LABEL,routes=routes,budgets=limits,policy=cfg,
         clients=rows("""SELECT id,name,active,quota,CASE WHEN day=date('now') THEN used ELSE 0 END used
                         FROM clients ORDER BY id DESC"""),
         events=rows('SELECT * FROM events ORDER BY id DESC LIMIT 25'),

@@ -122,6 +122,19 @@ function edit(){
 }
 modal.onclose=()=>$('#editor').replaceChildren()
 const strategies={smart:'Pemakaian terendah + rotasi Gemini',round:'Bergiliran',priority:'Prioritas utama lalu cadangan'}
+function cloudReport(){
+ const entries=Object.entries(data.monitoring||{})
+ if(!entries.length)return ''
+ const messages={loading:'Mengambil data…',empty:'Google belum melaporkan batas permintaan harian Gemini.',denied:'Akses ditolak. Periksa izin Monitoring Viewer dan aktivasi API.',error:'Gagal membaca data. Periksa kredensial dan koneksi server.'}
+ return '<div class=entry><strong>Google Cloud Monitoring</strong>'+entries.map(([id,report])=>{
+  const title='<p>Proyek '+esc(id)+'</p>'
+  if(report.state!=='ok')return title+'<small>'+esc(messages[report.state]||'Belum tersedia')+'</small>'
+  return title+report.rows.map(r=>{
+   const value=r.limit===null?r.used+' terpakai · batas belum tersedia':r.used===null?'Batas '+r.limit+' · pemakaian belum terpisah atau belum tersedia':r.used+' / '+r.limit+' terpakai · estimasi sisa '+Math.max(0,r.limit-r.used)
+   return '<div style="overflow-wrap:anywhere"><small>'+esc(r.name)+' · '+esc(r.location)+'<br>'+esc(r.metric)+'</small><br><b>'+value+'</b><br><small>Data '+new Date(r.stamp*1000).toLocaleString('id-ID')+'</small></div>'
+  }).join('')
+ }).join('')+'<p>Data Google bisa terlambat. Angka ini tidak ditambahkan lagi ke pool.</p></div>'
+}
 function quotaLine(x){
  const b=data.budgets[x.provider],q=x.quota
  const used=x.usage?.used??b.used
@@ -144,6 +157,7 @@ function poolView(){
  ${names.some(p=>b[p].legacy&&b[p].mode==='auto')?'<p>Batas lama 100/hari dialihkan ke Otomatis. Pilih Atur → Manual jika ingin membatasinya kembali.</p>':''}
  ${badge(cfg.free_only||!cfg.paid,!cfg.free_only&&cfg.paid?'Berbayar diizinkan':'Hanya label gratis')} &nbsp; ${strategies[cfg.strategy]}
  <p>Otomatis mengikuti data provider jika tersedia. Adaptif memantau pemakaian dan menjeda rute saat dibatasi. Batas manual direset pukul 00.00 UTC.</p>
+ ${cloudReport()}
  </section><section><h2>Rute dan batas provider</h2>${table(['Provider / Model','Pool','Pemakaian harian','RPM lokal','TPM lokal','Status',''],data.routes.map(x=>{
  const z={...b[x.provider],...x.usage}
  const status=x.blocked?'Ditolak':x.quota_wait?'Jeda '+x.quota_wait+' dtk':x.project_wait?'Jeda '+x.project_wait+' dtk':!x.active?'Nonaktif':z.wait?'Jeda '+z.wait+' dtk':z.rpd&&z.used>=z.rpd?'Batas harian':z.rpm&&z.recent>=z.rpm?'Batas RPM':'Siap'
@@ -250,6 +264,7 @@ function sourceView(){
  <small>${b.rpd?(b.mode==='auto'?'Pemakaian terukur':'Percobaan lokal hari ini')+' · '+b.used+' / '+b.rpd:(b.local??b.used)+' percobaan lokal hari ini · batas belum diketahui'}</small>
  ${b.rpd?'<progress style="width:100%;accent-color:#2dd4bf" value="'+b.used+'" max="'+b.rpd+'"></progress>':''}
  ${p==='Gemini'?`<small style="display:block">${rotate?'Rotasi + failover':'Prioritas + failover'} · ${data.budgets.Gemini.rpd?data.budgets.Gemini.rpd+' per proyek per hari':'Adaptif per proyek'}</small>${items.some(x=>!x.project)?'<p>Isi nomor proyek pada setiap kunci. Kunci tanpa nomor tidak menambah kuota gabungan.</p>':''}`:''}
+ ${p==='Gemini'?cloudReport():''}
  ${items.map(x=>`<div class=entry><div class=flex><span style="display:inline">#${x.id} · ${x.blocked?'Ditolak':x.quota_wait?'Jeda '+x.quota_wait+' dtk':x.project_wait?'Jeda '+x.project_wait+' dtk':!x.active?'Jeda':x.tier!=='free'&&data.policy.free_only?'Di luar mode gratis':rotate?'Rotasi':x===first?'Utama':'Cadangan'}</span><small>${x.coding?'Chat + coding':'Chat'} · ${x.tier==='free'?'Gratis':x.tier==='paid'?'Berbayar':'Di luar pool'}</small></div>
  <div style="overflow-wrap:anywhere">${esc(x.model)}</div><small>${x.successes}/${x.calls} berhasil · ${x.total_tokens} token</small>
  <small style="display:block">${x.project?'Proyek '+esc(x.project)+' · ':x.account?esc(x.account)+' · ':''}${quotaLine(x)}</small>
