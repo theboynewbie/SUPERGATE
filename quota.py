@@ -90,7 +90,7 @@ class Quotas:
             return p+':'+r['account']+':'+r['model']
         if p=='OpenRouter':
             return p+':'+r['account']+(':free' if free_model(r['model']) else ':paid')
-        return p
+        return p+':'+('account:'+r['account'] if r['account'] else 'route:'+str(r['id']))
 
     def record(self,r,reading):
         if not reading or (r['provider']=='OpenRouter' and not free_model(r['model'])):
@@ -134,7 +134,7 @@ class Quotas:
             r['attempts']=h['attempts'] if h else 0
             q=readings.get(key) if r['mode']=='auto' else None
             r['source']='manual' if r['mode']=='manual' else 'auto' if q else 'adaptive'
-            r['quota_wait']=h['wait'] if h and r['provider'] in ('Groq','OpenRouter') else 0
+            r['quota_wait']=h['wait'] if h and r['provider']!='Gemini' else 0
             if q:
                 r['quota']={'limit':q['capacity'],'left':q['remaining'],'stamp':q['stamp']}
                 if not q['remaining']:
@@ -150,7 +150,10 @@ def summary(routes):
     # can share account limits, so count at most one reading per account.
     groups={}
     for r in routes:
-        key=(r['provider'],r['account'],r['project'])
+        account=r['account']
+        if not account and r['provider'] not in ('Gemini','Groq','OpenRouter'):
+            account=r['id']
+        key=(r['provider'],account,r['project'])
         groups.setdefault(key,[]).append(r)
     total=left=ready=unknown=0
     for group in groups.values():

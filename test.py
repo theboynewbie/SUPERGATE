@@ -64,7 +64,7 @@ with patch.object(httpx.AsyncClient,'send',mock):
     app.sql("UPDATE budgets SET day='2020-01-01',until_ts=0")
     app.sql("UPDATE quota_history SET resume=0")
     assert ask().status_code==200
-    assert app.budgets()['Groq']['wait']>0
+    assert app.routes_list(1)[0]['quota_wait']>0 and app.budgets()['Groq']['wait']==0
     assert app.budgets()['OpenAI']['used']==1
     app.sql('UPDATE budgets SET rpm=1')
     assert ask().status_code==429

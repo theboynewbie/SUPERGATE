@@ -253,7 +253,7 @@ def use_attempt(p,project='',rid=None):
            day=date('now') WHERE provider=?""",(p,))
     sql("DELETE FROM traffic WHERE ts<=unixepoch()-60")
     attempt=sql('INSERT INTO traffic(provider,ts) VALUES(?,unixepoch())',(p,)).lastrowid
-    if p=='Gemini' and rid is not None:
+    if rid is not None:
         sql('INSERT OR REPLACE INTO route_turn(route,attempt) VALUES(?,?)',(rid,attempt))
     if p=='Gemini':
         sql("DELETE FROM gemini_minute WHERE attempt NOT IN (SELECT id FROM traffic)")
@@ -345,14 +345,16 @@ async def _quick_setup(b,http,progress):
         existing=routes_list(rid) if rid else []
         if existing and existing[0]['model']==m and existing[0]['quota_wait']:
             raise HTTPException(429,'Kuota rute belum tersedia. Periksa Kuota pool.')
-        probe_route=dict(provider=p,model=m,project=project,
+        probe_route=dict(id=rid,provider=p,model=m,project=project,
                          account=existing[0]['account'] if existing else '')
         if router_reading and quota.free_model(m):
             if not router_reading[1]:
                 raise HTTPException(429,'Kuota harian model gratis OpenRouter habis.')
             quotas.record(probe_route,router_reading)
             router_reading=None
-        quotas.attempt(probe_route)
+        deferred=rid is None and p not in ("Gemini","Groq","OpenRouter")
+        if not deferred:
+            quotas.attempt(probe_route)
         attempt=use_attempt(p,project)
         prompt='Reply OK.' if chat_only else 'Call the ping tool once. No text.'
         payload=dict(model=m,messages=[dict(role='user',content=prompt)],max_tokens=1024)
@@ -449,6 +451,9 @@ async def _quick_setup(b,http,progress):
             sql('UPDATE keyinfo SET blocked=0 WHERE route=?',(rid,))
             if p=='Gemini':
                 assign_project(rid,project)
+            if deferred:
+                probe_route['id']=rid
+                quotas.attempt(probe_route)
             quotas.success(probe_route)
             observe(rid,'Tes',200,res.headers)
             sql('COMMIT')
@@ -511,7 +516,7 @@ def routes_list(rid=None):
             coalesce(g.project,'') project,coalesce(rt.attempt,0) last_turn,
             CASE WHEN provider='Gemini' THEN max(0,coalesce(rt.until_ts,0)-unixepoch(),coalesce(w.until_ts,
             CASE WHEN g.project IS NULL OR g.project='' THEN (SELECT max(until_ts) FROM gemini_wait) END,0)-unixepoch())
-            ELSE 0 END project_wait
+            ELSE max(0,coalesce(rt.until_ts,0)-unixepoch()) END project_wait
             FROM routes LEFT JOIN members ON id=members.route LEFT JOIN keyinfo ON id=keyinfo.route
             LEFT JOIN route_turn rt ON rt.route=id LEFT JOIN gemini_routes g ON g.route=id LEFT JOIN gemini_wait w ON w.project=g.project"""
     result=rows(query+' ORDER BY preferred DESC,id') if rid is None else list(map(dict,sql(query+' WHERE id=?',(rid,))))
@@ -543,7 +548,7 @@ def configure(b):
     sql("INSERT OR REPLACE INTO members VALUES(?,?,?)",(b['id'],b['tier'],b.get('coding') is True))
     sql("UPDATE budgets SET rpd=?,rpm=? WHERE provider=?",(daily,minute,p))
     sql("UPDATE quota_mode SET mode=?,legacy=0 WHERE provider=?",(mode,p))
-    if p in ('Groq','OpenRouter') and 'account' in b:
+    if p!='Gemini' and 'account' in b:
         sql('INSERT OR REPLACE INTO quota_account VALUES(?,?)',(b['id'],account.lower()))
 
 def available(b):
@@ -569,15 +574,16 @@ def candidates(model,session):
     budget['Gemini']=combined
     if not choices:
         raise HTTPException(429,'Semua rute sedang jeda atau mencapai batas lokal')
-    # Keep provider ordering and pricing tiers. Rotate compatible Gemini
-    # routes within their existing slots, including auto and exact model IDs.
+    # Preserve provider order and price tiers, rotating only compatible routes.
     if cfg['strategy']!='priority':
-        for tier in ('free','paid','off'):
-            slots=[i for i,x in enumerate(choices) if x['provider']=='Gemini' and x['tier']==tier]
-            def key_order(x):
-                if session and cfg['strategy']=='smart':
-                    return digest(session+':Gemini:'+str(x['id']))
-                return x['last_turn']
+        groups={}
+        for i,x in enumerate(choices):
+            groups.setdefault((x['provider'],x['tier']),[]).append(i)
+        def key_order(x):
+            if session and cfg['strategy']=='smart':
+                return digest(session+':'+x['provider']+':'+str(x['id']))
+            return x['last_turn']
+        for slots in groups.values():
             rotated=sorted((choices[i] for i in slots),key=key_order)
             for i,x in zip(slots,rotated):
                 choices[i]=x
@@ -609,7 +615,7 @@ def candidates(model,session):
                     rank=0.5
             tie=0
             if cfg['strategy']=='smart' and not session and x['source']=='adaptive':
-                tie=b['used'] if p=='Gemini' else x['attempts']
+                tie=b['used']
             return x['tier']=='paid',rank,tie
         choices.sort(key=score)
     return choices
@@ -618,7 +624,7 @@ def reserve(x,model):
     cfg=policy()
     current=next(iter(routes_list(x['id'])),None)
     p=x['provider']
-    if not current or current["quota_wait"] or current["project_wait"] or current["project"]!=x["project"] or not allowed(current,model,cfg):
+    if not current or current["quota_wait"] or current["project_wait"] or current["project"]!=x["project"] or current["account"]!=x["account"] or current["model"]!=x["model"] or not allowed(current,model,cfg):
         return None
     b=budgets()[p]
     if not available(route_budget(b,current['project'])):
@@ -640,13 +646,15 @@ def retry_seconds(retry,delay):
 
 def cooldown(p,status,retry,project="",rid=None,probe=None):
     delay=retry_seconds(retry,{402:3600,429:60}.get(status,15))
-    if status==429:
+    if status==429 or (status==402 and p!="Gemini"):
         current=probe or (next(iter(routes_list(rid)),None) if rid is not None else None)
         if current:
-            delay=quotas.limited(current,retry_seconds(retry,None))
-            if p in ('Groq','OpenRouter') and budgets()[p]['mode']!='manual':
+            if p!='Gemini' and rid is None and p not in ('Groq','OpenRouter'):
                 return
-    if p=='Gemini' and rid is not None and (status>=500 or status==408):
+            delay=quotas.limited(current,delay if status==402 else retry_seconds(retry,None))
+            if p!='Gemini':
+                return
+    if rid is not None and (status>=500 or status==408):
         sql('UPDATE route_turn SET until_ts=max(until_ts,unixepoch()+?) WHERE route=?',
             (max(1,min(31536000,delay)),rid))
         return
@@ -1042,6 +1050,17 @@ async def chat(r:Request):
                 streaming=True
                 return StreamingResponse(stream(),media_type='text/event-stream',headers=headers)
             data=await res.aread()
+            if p=='CoArena':
+                try:
+                    pk.check_coarena(res)
+                except HTTPException as exc:
+                    observe(route['id'],'Chat',exc.status_code,res.headers)
+                    log(exc.status_code)
+                    if exc.status_code==403:
+                        sql('UPDATE keyinfo SET blocked=1 WHERE route=?',(route['id'],))
+                    else:
+                        cooldown(p,502,None,rid=route['id'])
+                    continue
             if p=='Gemini':
                 remember(scope,data,{})
             try:

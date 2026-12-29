@@ -19,6 +19,14 @@ Buka **Provider → Tambah cepat**, lalu tempel satu kunci per baris. Pratinjau 
 | TokenRouter | `TOKENROUTER_API_KEY` |
 | Groq | `gsk_` atau `GROQ_API_KEY` |
 
+### Rotasi dan failover semua provider
+
+Di **Kuota pool → Strategi**, pilih **Bergiliran** untuk membagi permintaan di antara kunci aktif yang cocok dalam provider dan tingkat tarif yang sama. Strategi bawaan juga merotasi kunci, dengan mempertimbangkan kuota terukur dan mempertahankan pilihan sesi bila header X-Supergate-Session dikirim. Pilih **Prioritas utama lalu cadangan** untuk mendahulukan kunci utama. Pengaturan juga berlaku pada auto dan ID model langsung. Model coding memerlukan rute yang mendukung tool calling.
+
+Untuk CoArena dan provider lain tanpa pengelompokan khusus, setiap rute memiliki jeda sendiri. Jika beberapa kunci berbagi satu akun, isi **Kuota pool → Atur → Label akun** dengan nilai yang sama agar 429 dan 402 menjeda kelompok tersebut. Gemini tetap memakai nomor proyek. Groq dan OpenRouter tetap memakai kelompok kuota bersama secara bawaan. Beri label berbeda hanya untuk akun independen. Batas manual lokal tetap berlaku bersama sesuai pengaturan provider.
+
+Sebelum streaming dimulai, timeout, 408 atau 5xx menjeda rute yang gagal. Respons 401/403 memblokir kunci yang ditolak. Gateway mencoba rute berikutnya yang tersedia untuk permintaan yang sama. Respons yang sudah dialirkan tidak diulang. Jalankan `python test_rotation.py` untuk simulasi tanpa key asli.
+
 ### CoArena
 
 Buka [pengaturan API CoArena](https://coarena.ai/account/api) dan gunakan kunci pribadi dengan izin `inference:write`. Baca syarat Model API dan tinjau penggunaan data sebelum memutuskan untuk mengaktifkannya. CoArena menyimpan permintaan dan balasan serta dapat melisensikan data tersebut. Hindari mengirim data sensitif. Lihat [referensi CoArena](https://coarena.ai/developers).
@@ -128,7 +136,7 @@ unset KEY
 ```
 
 ## Perilaku
-- auto mengikuti strategi rotasi Gemini atau prioritas kunci utama lalu mencoba rute aktif lain pada HTTP 402, 408, 429, 5xx atau gangguan koneksi sebelum streaming. Model spesifik membatasi percobaan ke rute dengan ID model sama. Setiap aplikasi punya akses ke semua rute yang diizinkan secara global. Prompt bisa diterima beberapa provider dan dikenai biaya berulang. Tidak ada batas biaya.
+- auto mengikuti strategi rotasi antar-kunci atau prioritas kunci utama lalu mencoba rute aktif lain pada HTTP 402, 408, 429, 5xx atau gangguan koneksi sebelum streaming. Model spesifik membatasi percobaan ke rute dengan ID model sama. Setiap aplikasi punya akses ke semua rute yang diizinkan secara global. Prompt bisa diterima beberapa provider dan dikenai biaya berulang. Tidak ada batas biaya.
 - Kuota dihitung per panggilan chat yang mendapat rute, termasuk kegagalan. Statistik mencatat tiap percobaan ke provider, menyimpan metadata selama 30 hari dengan pembersihan saat chat. Token bernilai 0 bila usage tidak tersedia, terutama untuk streaming. Prompt dan jawaban tidak ditulis ke database.
 - Untuk satu admin dan satu replika. Cadangkan volume supergate_data saat container berhenti dan simpan MASTER_KEY terpisah. Jangan hapus volume saat upgrade.
 - Untuk tes simulasi, instal requirements.txt di Python 3.12 dan jalankan python test.py. Tes memakai SQLite dalam memori.
