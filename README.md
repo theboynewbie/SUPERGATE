@@ -1,4 +1,4 @@
-# Supergate 3.5.1
+# Supergate 3.5.2
 
 Gateway AI self-hosted untuk OpenCode dengan dashboard Bahasa Indonesia, kuota gabungan, failover dan streaming.
 
@@ -109,7 +109,7 @@ Pilih **Bergiliran** untuk merotasi key Gemini yang cocok, atau **Prioritas utam
 
 ## Tambah cepat Gemini, Groq dan OpenRouter
 
-Untuk upgrade dari v2.1, v3.0, v3.1 atau v3.2, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.5.1 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
+Untuk upgrade dari v2.1, v3.0, v3.1 atau v3.2, cadangkan volume data saat stack berhenti, pertahankan MASTER_KEY, nama stack dan DB_FILE. Gunakan Pull and redeploy di Portainer. Periksa label versi 3.5.2 di dashboard. Bila masih versi lama, pastikan image dibangun ulang dari commit terbaru. Tabel statistik ditambahkan otomatis dan dimulai dari nol.
 
 1. Gunakan proyek Gemini Developer API yang sudah dipastikan berada di Free Tier melalui [AI Studio](https://aistudio.google.com/api-keys). Jangan kirim key ke chat atau masukkan ke Git.
 2. Buka Provider → Tambah cepat. Tempel satu atau beberapa API key, satu per baris. Alternatif untuk Gemini lama, pilih Atur otomatis pada kartu kuncinya. Periksa paket gratis dan konfirmasikan, lalu klik Tes & simpan.
@@ -143,15 +143,15 @@ Jalankan di server Docker yang dikelola Portainer.
 ```bash
 git clone https://github.com/theboynewbie/SUPERGATE.git
 cd SUPERGATE
-docker build -t supergate:3.5.1 .
+docker build -t supergate:3.5.2 .
 ```
 
 Lanjutkan ke langkah 3 dengan file portainer.yml dari repo ini. Langkah 1 dan 2 adalah alternatif jika kamu memakai paket ZIP terpisah.
 
 ## Portainer Docker Standalone
 
-1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.5.1. Jika memakai Upload, buat arsip build tar.gz dari sumber 3.5.1 dengan Dockerfile di root. Gunakan metode Git atau CLI di bawah jika lebih mudah. Build memerlukan akses image python:3.12-slim dan paket PyPI. Ini arsip build, bukan berkas Import Image.
-2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.5.1 .
+1. Pilih environment Docker Standalone. Buka Images → Build a new image → Upload. Nama image harus supergate:3.5.2. Jika memakai Upload, buat arsip build tar.gz dari sumber 3.5.2 dengan Dockerfile di root. Gunakan metode Git atau CLI di bawah jika lebih mudah. Build memerlukan akses image python:3.12-slim dan paket PyPI. Ini arsip build, bukan berkas Import Image.
+2. Alternatif dari direktori kode sumber di server jika menu build tidak tersedia, jalankan docker build -t supergate:3.5.2 .
 3. Di environment yang sama pilih Stacks → Add stack → Upload. Nama supergate. Unggah portainer.yml. Matikan opsi menarik image terbaru jika ada.
 4. Isi ADMIN_USERNAME, ADMIN_PASSWORD dan MASTER_KEY seperti pada bagian Portal admin.
 5. Klik Deploy the stack. Tunggu status healthy. Dari laptop jalankan ssh -N -L 4010:127.0.0.1:4010 user@IP_SERVER dan biarkan aktif. Buka http://127.0.0.1:4010 dan masuk dengan username serta password. Untuk akses jaringan privat, BIND_IP dapat diisi IP VPN server. Pakai HTTPS untuk akses di luar tunnel. Hindari akses publik langsung. Untuk reverse proxy pada host, teruskan ke 127.0.0.1:4010 dan matikan buffering SSE.
@@ -186,7 +186,7 @@ volumes:
 Isi variabel DB_FILE dengan nama file .db lama di volume tersebut, tanpa /data/. Jangan jalankan kedua stack bersamaan. Kunci aplikasi lama tetap bisa digunakan dengan database yang sama. Kunci baru berawalan sg_. Jika aplikasi membaca header provider, gunakan X-Supergate-Provider.
 
 ## Upgrade dari Supergate 1.0 atau 2.0
-Build image supergate:3.5.1. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.5.1 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
+Build image supergate:3.5.2. Cadangkan volume saat stack berhenti. Edit stack Supergate yang sama, ubah tag image ke 3.5.2 dan pertahankan semua variabel, volume dan nama database. Tabel baru otomatis dibuat saat aplikasi mulai. Untuk upgrade dari 1.0, hitungan provider dimulai dari nol saat upgrade. Sesuaikan batas hari pertama dengan kuota yang masih tersedia. Riwayat dan kuota aplikasi tetap ada.
 
 ## Kuota otomatis dan adaptif
 

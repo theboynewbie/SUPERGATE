@@ -37,6 +37,42 @@ async def call(method, path, payload=None):
         pass
     raise HTTPException(502,'Layanan Gemini Web tidak merespons dengan benar. Periksa container dan kunci internal.')
 
+# Only return fixed messages. Upstream details may contain session data or URLs.
+CHECK_ERRORS = (
+    (('出口被上游限流', 'http 429', '/sorry/'), 'limited',
+     'Google membatasi permintaan. Tunggu sebelum mencoba lagi.'),
+    (('拿不到出口',), 'capacity',
+     'Jalur keluar gateway sedang tidak tersedia. Tunggu hingga kapasitas tersedia.'),
+    (('缺 osid',), 'incomplete',
+     'Data sesi tidak lengkap. Periksa login akun yang dipilih di Gemini.'),
+    (('cookie 已失效', 'cookie 无效', 'no snlm0e', 'http 401'), 'login',
+     'Google tidak mengenali sesi. Periksa login dan indeks akun di Gemini.'),
+    (('no such host', 'dns', 'temporary failure in name resolution', 'dial tcp: lookup'), 'dns',
+     'Nama host tidak dapat ditemukan. Periksa DNS container gemini-web.'),
+    (('x509:', 'certificate', 'tls:'), 'tls',
+     'Koneksi TLS gagal. Periksa waktu server dan sertifikat di container gemini-web.'),
+    (('timeout', 'timed out', 'deadline exceeded'), 'timeout',
+     'Waktu tunggu habis. Periksa koneksi dari container gemini-web ke Google.'),
+    (('http 403', 'http 451', 'access denied'), 'denied',
+     'Akses ke Google ditolak. Periksa ketersediaan layanan untuk akun dan jaringan ini.'),
+    (('network is unreachable', 'connection refused', 'connection reset', 'dial tcp', 'eof'), 'network',
+     'Koneksi gateway ke Google gagal. Periksa jaringan keluar container gemini-web.'),
+    (('http 500', 'http 502', 'http 503', 'http 504'), 'upstream',
+     'Layanan tujuan sedang bermasalah. Coba lagi nanti.'),
+)
+
+
+def check_summary(result):
+    if result.get('ok') is True:
+        return dict(ok=True, code='valid', message='Sesi Google valid.')
+    detail = str(result.get('detail') or '').lower()
+    for markers, code, message in CHECK_ERRORS:
+        if any(marker in detail for marker in markers):
+            return dict(ok=False, code=code, message=message)
+    return dict(ok=False, code='unknown',
+                message='Penyebab belum dikenali. Periksa log lokal gemini-web pada waktu pengujian.')
+
+
 def public_summary(accounts, requests, config):
     stats = {}
     history = requests.get('items') or []
@@ -106,7 +142,7 @@ def register(app, guard):
                 path=f'cookies/{aid}'
                 if op=='check':
                     result=await call('POST',path+'/check')
-                    return {'ok':result.get('ok') is True}
+                    return check_summary(result)
                 if op=='delete':
                     await call('DELETE',path)
                 elif op=='enable' and type(b.get('enabled'))==bool:

@@ -68,7 +68,18 @@ with patch.object(httpx.AsyncClient,'send',fake):
     a=c.get(path+'status')
     assert 'PRIVATE' not in a.text and a.json()['accounts'][0]['tokens']==30
     assert a.json()['anonymous']==1
-    assert manage(action='check',id=1).json()=={'ok':False}
+    checked=manage(action='check',id=1)
+    assert checked.json()['ok'] is False and checked.json()['code']=='unknown'
+    assert 'PRIVATE' not in checked.text
+    for detail,code in [('出口被上游限流','limited'), ('拿不到出口','capacity'),
+                        ('cookie 缺 OSID','incomplete'), ('cookie 已失效','login'),
+                        ('dial tcp: lookup example: no such host','dns'),
+                        ('x509: certificate signed by unknown authority','tls'),
+                        ('context deadline exceeded','timeout'), ('HTTP 403','denied'),
+                        ('connection reset by peer','network'), ('HTTP 502','upstream')]:
+        result=app.web.check_summary({'ok':False,'detail':detail+' PRIVATE'})
+        assert result['code']==code and 'PRIVATE' not in str(result)
+    assert app.web.check_summary({'ok':True,'detail':'PRIVATE'})['code']=='valid'
     assert manage(action='enable',id=1,enabled=False).is_success
     assert manage(action='delete',id=1).is_success
     assert manage(action='strict',enabled=False).is_success and not config['strict_model']
