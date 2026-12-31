@@ -8,12 +8,14 @@ RUN git init && git remote add origin https://github.com/zexadev/gemini-web2api-
     test "$(git rev-parse HEAD)" = 928cacefeed35ad0990d8649d598dd2929c8a7a3
 RUN mkdir -p /out/data && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gateway .
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM python:3.12-slim
 WORKDIR /app
 COPY --from=builder /src/LICENSE /app/LICENSE
 COPY --from=builder /out/gateway /app/gateway
 COPY --from=builder --chown=65532:65532 /out/data /data
 COPY gemini-web.json /app/web.json
+RUN mkdir -p /run/sg-web && chown 10001:10001 /run/sg-web && chmod 750 /run/sg-web
+COPY --chmod=644 web_bootstrap.py /app/web_bootstrap.py
 USER 65532:65532
-ENTRYPOINT ["/app/gateway"]
+ENTRYPOINT ["python","/app/web_bootstrap.py","gateway","/app/gateway"]
 CMD ["--config","/app/web.json","--db","/data/gemini.db"]

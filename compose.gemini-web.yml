@@ -1,26 +1,2 @@
-# Overlay for docker-compose.yml. No separate public listener or public admin API.
-services:
-  supergate:
-    environment:
-      SG_WEB_KEY: ${SG_WEB_KEY:?Isi SG_WEB_KEY}
-      SG_WEB_ADMIN: ${SG_WEB_ADMIN:?Isi SG_WEB_ADMIN}
-  gemini-web:
-    build:
-      context: .
-      dockerfile: Dockerfile.gemini-web
-    restart: unless-stopped
-    network_mode: service:supergate
-    depends_on:
-      supergate:
-        condition: service_started
-        restart: true
-    environment:
-      API_KEY: ${SG_WEB_KEY:?Isi SG_WEB_KEY}
-      ADMIN_TOKEN: ${SG_WEB_ADMIN:?Isi SG_WEB_ADMIN}
-    volumes:
-      - gemini_web_data:/data
-    security_opt:
-      - no-new-privileges:true
-    cap_drop: [ALL]
-volumes:
-  gemini_web_data:
+# Compatibility for stacks that still list the old overlay. Both services are now in docker-compose.yml.
+services: {}

@@ -1,6 +1,8 @@
 services:
   supergate:
     build: .
+    entrypoint: ["python", "/app/web_bootstrap.py", "supergate"]
+    command: ["uvicorn","app:app","--host","0.0.0.0","--port","4010","--no-access-log"]
     pull_policy: build
     restart: unless-stopped
     ports:
@@ -13,7 +15,10 @@ services:
       ADMIN_USERNAME: "${ADMIN_USERNAME:-muis24}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-${ADMIN_TOKEN:-}}"
       MASTER_KEY: ${MASTER_KEY:?Isi MASTER_KEY}
+      SG_WEB_KEY: "${SG_WEB_KEY:-}"
+      SG_WEB_ADMIN: "${SG_WEB_ADMIN:-}"
     volumes:
+      - sg_web_keys:/run/sg-web
       - data:/data
       # - /opt/supergate/google-monitoring.json:/run/secrets/google-monitoring.json:ro
     security_opt:
@@ -24,5 +29,28 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+  gemini-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.gemini-web
+    pull_policy: build
+    restart: unless-stopped
+    network_mode: service:supergate
+    depends_on:
+      supergate:
+        condition: service_started
+        restart: true
+    environment:
+      SG_WEB_KEY: "${SG_WEB_KEY:-}"
+      SG_WEB_ADMIN: "${SG_WEB_ADMIN:-}"
+    group_add: ["10001"]
+    volumes:
+      - sg_web_keys:/run/sg-web:ro
+      - gemini_web_data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
 volumes:
   data:
+  gemini_web_data:
+  sg_web_keys:
