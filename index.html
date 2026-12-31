@@ -3,7 +3,7 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f5f6fa;color:#17243d;font:15px/1.5 system-ui}main{width:min(1120px,92%);margin:auto}header,.flex,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.flex{justify-content:space-between}header{padding:22px 0;border-bottom:1px solid #dde2ef}strong{font-size:22px;letter-spacing:-1px}i{font-style:normal;background:#5846ec;color:white;border-radius:12px;padding:5px 10px;margin-right:9px}small,label,p,td{color:#586880}h1{letter-spacing:-1.2px;margin:30px 0 4px}h2{font-size:18px;margin:0 0 14px}section,dialog{background:white;border:1px solid #e3e6ef;border-radius:18px;padding:24px;margin:18px 0;overflow:auto;box-shadow:0 4px 14px #21305705}dialog,#login{width:min(430px,94%);margin:auto}#login{margin-top:12vh}dialog::backdrop{background:#14234277}button,input,select{font:inherit;border:1px solid #dfe3ed;padding:10px 14px;border-radius:10px;background:white;color:inherit}input,select{width:100%;margin:5px 0 16px}button{cursor:pointer;font-weight:600;font-size:14px}button:hover{border-color:#5944df}.primary,.on{background:#5744de;color:white;border-color:transparent}nav{margin-top:24px;gap:6px}nav button{background:transparent;border:none}table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}th,td{font-size:14px;padding:13px 10px;border-bottom:1px solid #edf0f6}th{background:#f7f8fc}td button{padding:5px 9px;margin-right:5px}em{font-style:normal;color:#087559;background:#dcf8ef;border-radius:24px;padding:4px 10px;font-size:13px}.off,#error{color:#a33624;background:#ffede7}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.grid section{margin-bottom:0}b{font-size:29px;display:block}code{overflow-wrap:anywhere;color:#5443ce}#chart{display:flex;height:170px;gap:4%;align-items:end;text-align:center;font-size:12px;color:#65728a}#chart div{flex:1}span{display:block;background:linear-gradient(#7562fa,#bdb4ff);border-radius:6px;margin:6px auto;width:70%}footer{padding:20px 0 50px} @media(max-width:680px){.grid{grid-template-columns:1fr 1fr}section{padding:14px}nav button{padding:8px}#chart{gap:1%}}
 textarea{display:block;width:100%;font:inherit;padding:12px;border:1px solid #dfe3ed;border-radius:10px;margin:6px 0 16px}button:disabled{opacity:.55}.sources{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(440px,100%),1fr));gap:16px}.source{background:#112136;color:#f1f5f9;border:none}.source h2{margin:0}.source p,.source small{color:#bbcbdf}.source button{background:#1c344b;border-color:#36516b;color:#88f1da;padding:7px 10px}.source button:hover{background:#234860}.entry{border-top:1px solid #35516b;margin-top:15px;padding-top:15px}.entry span{background:none;width:auto;margin:0;color:#5eead4}.actions{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-top:10px}.actions button{font-size:13px}.sources section{margin:0}dialog{max-height:90vh;overflow:auto}#login{padding:32px;border-radius:20px}#login h2{font-size:24px;margin:0}#login p{font-size:14px;margin:6px 0 22px}#login .primary{width:100%;padding:13px}#login label{font-weight:600;font-size:14px}.pw{position:relative}.pw input{padding-right:108px}.pw button{position:absolute;right:4px;top:10px;border:0;padding:6px;font-size:12px;color:#5543cf}#error:empty{display:none}#login #error{padding:9px;border-radius:7px}dialog:has(#catalog){width:min(530px,96%)}#catalog{padding:4px;min-height:165px}#catalog option{padding:6px 8px;border-radius:5px}#catalog option:checked{background:#5744de;color:white}#modelResult:empty{display:none}#findModel{margin-top:8px}</style>
-<main><header><strong><i>◈</i>Supergate</strong><small>AI GATEWAY &nbsp; / &nbsp; 3.4.2</small><button id=exit hidden>Keluar</button></header>
+<main><header><strong><i>◈</i>Supergate</strong><small>AI GATEWAY &nbsp; / &nbsp; 3.5.0</small><button id=exit hidden>Keluar</button></header>
 <section id=login><h2>Masuk ke Supergate</h2><p>Gunakan akun administrator untuk mengelola gateway.</p>
 <form id=signin method=post action="/admin/login">
 <label>Username<input type=text id=user name=username required autocomplete=username autocapitalize=none spellcheck=false placeholder="Masukkan username"></label>
@@ -14,7 +14,7 @@ textarea{display:block;width:100%;font:inherit;padding:12px;border:1px solid #df
 <script>
 const $=s=>document.querySelector(s), esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 let data,tab=0
-const titles=['Ringkasan','Provider','Kunci API','Aktivitas','Kuota pool','Playground'],modal=$('dialog')
+const titles=['Ringkasan','Provider','Kunci API','Aktivitas','Kuota pool','Playground','Gemini Web'],modal=$('dialog')
 $('#url').textContent=location.origin+'/v1'
 async function readJson(r,path){
  const raw=await r.text()
@@ -86,6 +86,7 @@ function render(i){
  let h='<div class=flex><h1>'+titles[i]+'</h1><button onclick="refresh()">↻ Perbarui</button></div>'
  const d=new Date(),days=Array.from({length:7},(_,j)=>new Date(+d-(6-j)*86400000).toISOString().slice(0,10))
  const stats=days.map(day=>data.daily.find(x=>x.day===day)||{day,total:0,success:0,tokens:0}),today=stats[6]
+ if(i===6){$('#view').innerHTML=h+'<section id=webPanel>Memuat akun…</section>';webPanel($('#webPanel'));return}
  if(i===5){$('#view').innerHTML=h+playground();return}
  if([0,1,4].includes(i))h+=safety()
  if(i===1)h+=sourceView()
@@ -260,7 +261,7 @@ function sourceView(){
  const items=data.routes.filter(x=>x.provider===p),b=data.budgets[p].combined||data.budgets[p]
  const rotate=items.length>1&&data.policy.strategy!=='priority'
  const first=items.find(x=>!x.quota_wait&&!x.project_wait&&x.active&&!x.blocked&&(!data.policy.free_only||x.tier==='free'))
- return `<section class=source><div class=flex><h2>${esc(p)}</h2>${badge(!b.wait,b.wait?'Jeda '+b.wait+' dtk':items.length+' kunci')}</div>
+ return `<section class=source><div class=flex><h2>${esc(p)}</h2>${badge(!b.wait,b.wait?'Jeda '+b.wait+' dtk':items.length+(p==='Gemini Web'?' rute':' kunci'))}</div>
  <small>${b.rpd?(b.mode==='auto'?'Pemakaian terukur':'Percobaan lokal hari ini')+' · '+b.used+' / '+b.rpd:(b.local??b.used)+' percobaan lokal hari ini · batas belum diketahui'}</small>
  ${b.rpd?'<progress style="width:100%;accent-color:#2dd4bf" value="'+b.used+'" max="'+b.rpd+'"></progress>':''}
  ${p==='Gemini'?`<small style="display:block">${rotate?'Rotasi + failover':'Prioritas + failover'} · ${data.budgets.Gemini.rpd?data.budgets.Gemini.rpd+' per proyek per hari':'Adaptif per proyek'}</small>${items.some(x=>!x.project)?'<p>Isi nomor proyek pada setiap kunci. Kunci tanpa nomor tidak menambah kuota gabungan.</p>':''}`:''}
@@ -359,9 +360,71 @@ function quick(id){
  }
  modal.showModal()
 }
+async function webPanel(root,notice=''){
+ if(!data.gemini_web){
+  root.innerHTML='<h2>Layanan belum diaktifkan</h2><p>Jalankan Supergate dengan <code>compose.gemini-web.yml</code> sesuai README. Rute Gemini Web akan dilewati selama layanan dinonaktifkan.</p>'
+  return
+ }
+ try{
+  const s=await api('/gemini-web/status')
+  if(!root.isConnected)return
+  const routes=data.routes.filter(r=>r.provider==='Gemini Web')
+  const time=t=>t?new Date(t*1000).toLocaleString('id-ID'):'—'
+  const n=x=>x.toLocaleString('id-ID')
+  const labels={dead:'Periksa sesi',unknown:'Belum diuji',ok:'Normal',disabled:'Dijeda'}
+  const accounts=s.accounts.map(a=>[
+   '<b>'+esc(a.label||'Akun '+a.id)+'</b><small>#'+a.id+' · '+a.failures+' gagal</small>',
+   badge(a.enabled&&a.health==='ok',a.enabled?labels[a.health]:'Dijeda'),
+   time(a.last_ok),time(a.last_used),n(a.calls),n(a.tokens),
+   `<div class=actions><button onclick="webAction(this,'check',${a.id})">Cek sesi</button>
+    <button onclick="webAction(this,'enable',${a.id},${!a.enabled})">${a.enabled?'Jeda':'Aktifkan'}</button>
+    <button onclick="webAction(this,'delete',${a.id})">Hapus</button></div>`])
+  root.innerHTML=`<div class=flex><h2>Akun Google · ${s.accounts.filter(a=>a.enabled).length} aktif dari ${accounts.length}</h2>
+    <button onclick="addWebAccount()">+ Tambah akun</button></div>
+   <p>Rotasi otomatis mendahulukan akun dengan kegagalan autentikasi paling sedikit, lalu akun yang paling lama tidak dipakai. Kuota setiap akun tetap terpisah.</p>
+   <p role=status>${esc(notice)}</p>
+   <div style="overflow-x:auto">${table(['Akun','Status','Sukses terakhir','Dipilih terakhir','Panggilan','Est. token','Tindakan'],accounts,'Belum ada akun. Model tertentu bisa merespons secara anonim.')}</div>
+   <p>Statistik dari ${s.sample} permintaan terakhir di gateway (maksimal 500). ${s.anonymous} tanpa ID akun. Token merupakan estimasi pemakaian. Klik Cek sesi untuk memvalidasi login Google.</p>
+   <div class=flex><h2>Model dan failover</h2><button class=primary onclick="chooseModel(null)">+ Pilih model</button></div>
+   <p>Strict Model ${badge(s.strict,s.strict?'Aktif':'Nonaktif')} <button onclick="webAction(this,'strict',null,${!s.strict})">${s.strict?'Nonaktifkan':'Aktifkan'} Strict Model</button></p>
+   <small>Jika Google menurunkan model teks, mode ketat mencoba akun berikutnya. Jika semua diturunkan, HTTP 429 memicu failover Supergate. Percakapan berkelanjutan ${s.multi_turn?'aktif':'nonaktif'}.</small>
+   ${routes.map(r=>`<div class="entry flex"><span>${esc(r.model)} · ${r.active&&!r.blocked?'Aktif':'Dijeda'} · ${r.coding?'Chat + coding':'Chat'}</span><button onclick="chooseModel(${r.id})">Tes atau ganti model</button></div>`).join('')}
+   <div class=actions><button onclick="render(1)">Kelola rute</button><button onclick="render(4)">Kuota pool</button><button onclick="render(5)">Playground</button></div>`
+ }catch(e){root.textContent=e.message}
+}
+async function webAction(button,action,id,enabled){
+ if(action==='delete'&&!confirm('Hapus sesi akun #'+id+' dari gateway? Tindakan ini permanen.'))return
+ button.disabled=true
+ try{
+  const r=await api('/gemini-web/manage',{action,id,enabled})
+  const msg=action==='check'?(r.ok?'Sesi Google valid.':'Verifikasi gagal. Periksa sesi dan koneksi gateway.'):'Perubahan tersimpan.'
+  if(button.isConnected)await webPanel($('#webPanel'),msg)
+ }catch(e){alert(e.message)}finally{button.disabled=false}
+}
+function addWebAccount(){
+ if(!isSecureContext)return alert('Gunakan HTTPS atau localhost untuk menambahkan akun.')
+ const f=$('#editor')
+ f.innerHTML=`<h2>Tambah akun Google</h2>
+ <p>Gunakan hanya sesi milikmu. Gateway menyimpan sesi ini di volume privat dan dapat mengakses Gemini atas nama akun tersebut. Jangan gunakan kata sandi Google.</p>
+ <label>Label akun<input name=label required maxlength=64 autocomplete=off placeholder="Akun pribadi"></label>
+ <label>Indeks akun Google (0–9)<input type=number name=idx required min=0 max=9 value=0></label>
+ <label>Cookie sesi Gemini<input name=session type=password required maxlength=100000 autocomplete=off></label>
+ <p role=alert id=webError></p><div class=flex><button type=button onclick="modal.close()">Batal</button><button class=primary>Tambah akun</button></div>`
+ f.onsubmit=async e=>{
+  e.preventDefault()
+  const fields=f.elements,submit=f.querySelector('.primary'),error=$('#webError')
+  submit.disabled=true
+  try{
+   await api('/gemini-web/manage',{action:'add',label:fields.label.value,index:fields.idx.valueAsNumber,session:fields.session.value})
+   if(submit.isConnected){modal.close();await webPanel($('#webPanel'),'Akun tersimpan. Klik Cek sesi untuk validasi.')}
+  }catch(e){error.textContent=e.message}finally{submit.disabled=false}
+ }
+ modal.showModal()
+}
 function chooseModel(id){
- const x=data.routes.find(r=>r.id===id),f=$('#editor')
- f.innerHTML=`<h2>Pilih model · ${esc(x.provider)} #${id}</h2>
+ const target=id===null?{provider:'Gemini Web'}:{id}
+ const x=id===null?{provider:'Gemini Web',model:'gemini-3.5-flash-lite'}:data.routes.find(r=>r.id===id),f=$('#editor')
+ f.innerHTML=`<h2>Pilih model · ${esc(x.provider)}${id?' #'+id:''}</h2>
  <p>Model saat ini<br><code>${esc(x.model)}</code></p>
  <div class=flex><label for=findModel>Cari nama atau ID</label><button type=button id=reloadModels>Perbarui katalog</button></div>
  <input type=search id=findModel placeholder="Cari model…" autocomplete=off>
@@ -375,6 +438,7 @@ function chooseModel(id){
  <div class=flex><button type=button id=cancelModel>Tutup</button><button type=submit class=primary disabled>Tes &amp; gunakan</button></div>`
  const list=$('#catalog'),search=$('#findModel'),count=$('#count'),out=$('#modelResult'),choice=$('#choice'),submit=f.querySelector('.primary'),reload=$('#reloadModels'),confirm=$('#confirmModel'),tier=$('#modelTier')
  let items=[],saving=false
+ if(id===null)$('#chatOnly').checked=true
  if(x.tier==='paid'&&!data.policy.free_only)tier.value='paid'
  function select(){
   confirm.checked=false
@@ -401,7 +465,7 @@ function chooseModel(id){
   out.textContent='Mengambil katalog provider…'
   items=[];filter();count.textContent=''
   try{
-   const result=await api('/discover',{id})
+   const result=await api('/discover',target)
    items=result.catalog
    filter()
    out.textContent=''
@@ -422,7 +486,7 @@ function chooseModel(id){
   Array.from(f.elements).forEach(el=>el.disabled=true)
   out.textContent='Memeriksa akses ke '+model+'…'
   try{
-   const result=await testModel({id,model,tier:tariff,chat_only:$('#chatOnly').checked,confirmed:true},
+   const result=await testModel({...target,model,tier:tariff,chat_only:$('#chatOnly').checked,confirmed:true},
     (phase,seconds)=>{out.textContent=(phase||'Memeriksa akses')+' · '+(seconds||0)+' dtk…'})
    if(out.isConnected)modal.close()
    await load()

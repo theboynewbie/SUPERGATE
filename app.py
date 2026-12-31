@@ -3,6 +3,7 @@ from pathlib import Path
 from contextlib import nullcontext
 import provider_keys as pk
 import quota
+import gemini_web as web
 import gemini_monitor
 from gemini_text import supports_native, native_text
 import httpx
@@ -33,6 +34,14 @@ hosts = dict(OpenAI='https://api.openai.com/v1', Groq='https://api.groq.com/open
              OpenRouter='https://openrouter.ai/api/v1', Gemini='https://generativelanguage.googleapis.com/v1beta/openai',
              DeepSeek='https://api.deepseek.com/v1')
 hosts.update(pk.EXTRA)
+hosts[web.NAME]=web.ORIGIN+'/v1'
+
+def connection(provider,key):
+    if provider==web.NAME:
+        web.require_web()
+        key=web.API_KEY
+    return pk.connection(provider,hosts[provider],key)
+
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 def rows(query):
@@ -84,6 +93,8 @@ async def discover(body, client=None):
     else:
         rid=None
         p,k=str(body.get('provider','')),str(body.get('secret','')).strip()
+        if p==web.NAME:
+            k=web.REFERENCE
         if p not in hosts or not k or not k.isascii() or not k.isprintable():
             raise HTTPException(400,'Isi kunci provider')
     started=time.monotonic()
@@ -92,7 +103,7 @@ async def discover(body, client=None):
             p,k=pk.classify(p,k)
             if p==pk.CLOUD:
                 k=await pk.with_account(http,hosts[p],k)
-            base,headers=pk.connection(p,hosts[p],k)
+            base,headers=connection(p,k)
             if p=='OpenRouter':
                 check=await http.get(hosts[p]+'/key',headers=headers,timeout=12)
                 if check.status_code!=200:
@@ -272,8 +283,13 @@ async def quick_setup(b,progress=None):
 
 async def _quick_setup(b,http,progress):
     selected=b.get('model')
+    new_web=b.get('provider')==web.NAME and b.get('id') is None
+    if new_web:
+        web.require_web()
+        if not selected:
+            raise HTTPException(400,'Pilih model Gemini Web.')
     tier=b.get('tier','free')
-    if selected is not None and (not isinstance(selected,str) or not 0<len(selected)<=150 or type(b.get('id'))!=int):
+    if selected is not None and (not isinstance(selected,str) or not 0<len(selected)<=150 or (not new_web and type(b.get('id'))!=int)):
         raise HTTPException(400,'Pilih model untuk kunci tersimpan.')
     if tier not in ('free','paid') or b.get('confirmed') is not True:
         raise HTTPException(400,'Konfirmasi tarif sebelum tes.')
@@ -287,6 +303,8 @@ async def _quick_setup(b,http,progress):
         if not old:
             raise HTTPException(404,'Rute tidak ada')
         p,k=old['provider'],vault.decrypt(old['secret']).decode()
+    elif new_web:
+        p,k=web.NAME,web.REFERENCE
     else:
         k=str(b.get('secret','')).strip()
         p,k=pk.classify(b.get('provider'),k)
@@ -297,7 +315,13 @@ async def _quick_setup(b,http,progress):
     if detect(k) and detect(k)!=p:
         raise HTTPException(400,'Awalan key tidak sesuai dengan provider.')
     project=project_number(b.get('project',current_project(rid))) if p=='Gemini' else ''
-    if rid is None:
+    if p==web.NAME:
+        web.require_web()
+        if not selected:
+            raise HTTPException(400,'Gunakan Pilih model di menu Gemini Web.')
+        if sql('SELECT 1 FROM routes WHERE provider=? AND model=? AND id!=?',(p,selected,rid or 0)).fetchone():
+            raise HTTPException(409,'Model ini sudah ada. Atur rute yang tersimpan.')
+    elif rid is None:
         for row in sql('SELECT id,secret FROM routes WHERE provider=?',(p,)):
             if secrets.compare_digest(vault.decrypt(row['secret']),k.encode()):
                 raise HTTPException(409,f"Sudah ada sebagai #{row['id']}. Gunakan Atur otomatis pada key itu.")
@@ -330,7 +354,7 @@ async def _quick_setup(b,http,progress):
     tool={'type':'function','function':{'name':'ping','description':'Test connectivity',
           'parameters':{'type':'object','properties':{}}}}
     chat_only=p in pk.EXTRA if selected is None else b.get('chat_only') is True
-    base,headers=pk.connection(p,hosts[p],k)
+    base,headers=connection(p,k)
     pending=deque(options[:3])
     router_reading=result['reading']
     unavailable=None
@@ -555,6 +579,8 @@ def available(b):
     return not b['wait'] and (not b['rpd'] or b['used']<b['rpd']) and (not b['rpm'] or b['recent']<b['rpm'])
 
 def allowed(x,m,cfg):
+    if x['provider']==web.NAME and not web.ENABLED:
+        return False
     if not x['active'] or x.get('blocked') or (cfg['free_only'] and x['tier']!='free'):
         return False
     if m in ('pool','coding'):
@@ -687,6 +713,8 @@ def guard(r:Request):
         sessions.pop(sid,None)
         raise HTTPException(401,'Silakan masuk kembali.')
 
+web.register(app,guard)
+
 @app.post('/admin/login')
 async def login(r:Request, response:Response):
     portal_request(r)
@@ -780,7 +808,7 @@ async def dashboard(auth=Depends(guard)):
                          local=b['used'],mode=b['mode'])
             if b['wait']:
                 b[name]['ready']=0
-    return dict(monitoring=gemini_monitor.dashboard(routes),checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=list(hosts),quick=pk.QUICK,prefixes=pk.PREFIX,labels=pk.LABEL,routes=routes,budgets=limits,policy=cfg,
+    return dict(monitoring=gemini_monitor.dashboard(routes),checks=rows('SELECT * FROM checks JOIN (SELECT id FROM routes) ON route=id ORDER BY stamp DESC'),providers=[p for p in hosts if p!=web.NAME],gemini_web=web.ENABLED,quick=pk.QUICK,prefixes=pk.PREFIX,labels=pk.LABEL,routes=routes,budgets=limits,policy=cfg,
         clients=rows("""SELECT id,name,active,quota,CASE WHEN day=date('now') THEN used ELSE 0 END used
                         FROM clients ORDER BY id DESC"""),
         events=rows('SELECT * FROM events ORDER BY id DESC LIMIT 25'),
@@ -887,7 +915,7 @@ async def change(kind:str, body:dict, auth=Depends(guard)):
             sql(f'UPDATE {kind} SET active=1-active WHERE id=?',(body['id'],))
     elif kind=='routes':
         p,m,k = [str(body.get(x,'')).strip() for x in ('provider','model','secret')]
-        if p not in hosts or not 0<len(m)<=150 or m in ('auto','pool','coding') or not k.isascii() or not k.isprintable() or not k:
+        if p==web.NAME or p not in hosts or not 0<len(m)<=150 or m in ('auto','pool','coding') or not k.isascii() or not k.isprintable() or not k:
             raise HTTPException(400,'Periksa provider, model dan kunci')
         p,k=pk.classify(p,k)
         if p==pk.CLOUD:
@@ -1102,7 +1130,7 @@ async def chat(r:Request):
             if supports_native(p,route['model'],payload):
                 res=await native_text(http,hosts[p],key,route['model'],payload['messages'])
             else:
-                base,auth_headers=pk.connection(p,hosts[p],key)
+                base,auth_headers=connection(p,key)
                 req=http.build_request('POST',base+'/chat/completions',
                     headers=auth_headers,
                     json={**payload,'model':route['model']})

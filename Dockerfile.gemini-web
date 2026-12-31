@@ -1,0 +1,19 @@
+# Build the same Go gateway used by Gemination, pinned to v4.33.0.
+FROM golang:1.26-alpine AS builder
+RUN apk add --no-cache git ca-certificates
+WORKDIR /src
+RUN git init && git remote add origin https://github.com/zexadev/gemini-web2api-go.git && \
+    git fetch --depth 1 origin 928cacefeed35ad0990d8649d598dd2929c8a7a3 && \
+    git checkout --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = 928cacefeed35ad0990d8649d598dd2929c8a7a3
+RUN mkdir -p /out/data && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gateway .
+
+FROM gcr.io/distroless/static-debian12:nonroot
+WORKDIR /app
+COPY --from=builder /src/LICENSE /app/LICENSE
+COPY --from=builder /out/gateway /app/gateway
+COPY --from=builder --chown=65532:65532 /out/data /data
+COPY gemini-web.json /app/web.json
+USER 65532:65532
+ENTRYPOINT ["/app/gateway"]
+CMD ["--config","/app/web.json","--db","/data/gemini.db"]

@@ -1,0 +1,11 @@
+{
+  "host": "127.0.0.1",
+  "port": 8083,
+  "admin_enabled": true,
+  "strict_model": true,
+  "log_requests": false,
+  "multi_turn": false,
+  "temporary_chat": true,
+  "request_timeout_sec": 75,
+  "retry_on_timeout": false
+}
