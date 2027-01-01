@@ -308,11 +308,12 @@ function quick(id){
  <label>API key · satu per baris<textarea style="-webkit-text-security:disc" name=keys required autocomplete=off spellcheck=false rows=3 placeholder="Tempel API key di sini"></textarea></label>
  <div id=identified role=status></div>
  <small>Untuk kunci tanpa awalan unik, pilih provider atau gunakan label seperti COARENA_API_KEY=… dan TOKENROUTER_API_KEY=… . Cloudflare menerima AccountID:token atau token dengan izin membaca akun. Kilo menerima token PAT atau bot.</small>`}
+ <div id=adaptionHelp hidden><label>ID stack Adaption Labs<input name=stack maxlength=150 value="${esc(old?.provider==='Adaption Labs'?old.model:'stack/deepseek-v4-1-flash-1017-1')}"></label><label>Tarif stack<select name=stackTier><option value="">Pilih sesuai akun</option><option value=free>Gratis (sudah saya cek)</option><option value=paid ${data.policy.free_only?'disabled':''}>Berbayar</option></select></label><small>Gunakan ID stack dari organisasi pemilik key. Tes chat memakai Responses API. Periksa tarif dan gunakan stack khusus tanpa data sensitif. Tes tool melalui Pilih model.</small></div>
  <div id=coaHelp hidden><p><a href="https://coarena.ai/account/api" target="_blank" rel="noopener noreferrer">Buka pengaturan API CoArena ↗</a></p>
  <small>Gunakan kunci pribadi coa_… dengan izin <b>inference:write</b>. Baca syarat Model API sebelum menyetujui. CoArena menyimpan permintaan dan jawaban serta dapat melisensikan data tersebut. Hindari data sensitif.</small></div>
  ${!old?'<div id=googleProject hidden><label>Nomor proyek Google Cloud (opsional, Gemini)<input name=project inputmode=numeric pattern="[1-9][0-9]{0,19}" placeholder="Satu proyek per impor"></label><small>Masukkan bersama hanya key Gemini dari proyek yang sama. Tanpa nomor, jeda berlaku bersama.</small></div>':''}
- <p>AI Horde, BazaarLink, Cloudflare AI, CoArena, Kado, Kilo dan TokenRouter diuji untuk chat. Untuk coding, gunakan Pilih model setelah disimpan. Tes mengirim pesan singkat, hingga 3 percobaan per key. Mode awal otomatis mengikuti data kuota yang tersedia. Kuota asli mengikuti provider.</p>
- <label><input style="width:auto" type=checkbox name=confirmed required> Saya sudah memeriksa paket gratis akun provider ini. Model dipilih dari katalog provider. Tes bisa dikenai biaya jika billing aktif.</label>
+ <p>Adaption Labs, AI Horde, BazaarLink, Cloudflare AI, CoArena, Kado, Kilo dan TokenRouter diuji untuk chat. Untuk coding, gunakan Pilih model setelah disimpan. Tes mengirim pesan singkat, hingga 3 percobaan per key. Mode awal otomatis mengikuti data kuota yang tersedia. Kuota asli mengikuti provider.</p>
+ <label><input style="width:auto" type=checkbox name=confirmed required> Saya sudah memastikan paket gratis untuk impor biasa dan tarif yang dipilih untuk stack Adaption. Tes bisa dikenai biaya jika billing aktif.</label>
  <pre id=results style="white-space:pre-wrap"></pre><div class=flex><button type=button onclick="modal.close()">Tutup</button><button class=primary>Tes &amp; simpan</button></div>`
  if(!old){
    const {keys,source}=f.elements
@@ -329,6 +330,7 @@ function quick(id){
        if(options.size===1)active.add([...options][0])
        return (i+1)+' · '+(options.size>1?'Provider tidak cocok':[...options][0]||'Pilih provider')
      })
+     $('#adaptionHelp').hidden=f.elements.stack.disabled=!active.has('Adaption Labs')
      $('#coaHelp').hidden=!active.has('CoArena')
      $('#googleProject').hidden=f.elements.project.disabled=!active.has('Gemini')
      $('#identified').textContent=result.join('   /   ')
@@ -336,9 +338,16 @@ function quick(id){
    }
    source.onchange=keys.oninput=preview
    preview()
- }else $('#coaHelp').hidden=old.provider!=='CoArena'
+ }else {
+   $('#coaHelp').hidden=old.provider!=='CoArena'
+   $('#adaptionHelp').hidden=f.elements.stack.disabled=old.provider!=='Adaption Labs'
+ }
  f.onsubmit=async e=>{
  e.preventDefault()
+ if(!f.elements.stack.disabled&&(!f.elements.stackTier.value||!f.elements.stack.value.trim())){
+   $('#results').textContent='Isi ID stack dan pilih tarif Adaption Labs.'
+   return
+ }
  if(importing)return
  const form=new FormData(f),out=$('#results'),btn=f.querySelector('.primary')
  const list=old?['']:[...new Set(form.get('keys').split(/\r?\n/).map(v=>v.trim()).filter(Boolean))]
@@ -351,7 +360,7 @@ function quick(id){
  if(!out.isConnected)break
  out.textContent+=(i+1)+' · '
  try{
- const r=await testModel({id,secret,provider:form.get('source'),project:form.get('project')??undefined,confirmed:true})
+ const r=await testModel({id,secret,provider:form.get('source'),stack:form.get('stack')||undefined,stack_paid:form.get('stackTier')==='paid',project:form.get('project')??undefined,confirmed:true})
  out.textContent+='#'+r.id+' '+r.provider+' · '+r.model+' · '+(r.coding?'auto, pool, coding':'auto, pool')+'\n'
  }catch(err){out.textContent+=err.message+'\n'}
  }
@@ -446,7 +455,7 @@ function chooseModel(id){
   confirm.checked=false
   submit.disabled=!list.value||saving
   const native=x.provider==='Gemini'&&['gemini-helium','gemini-4-helium'].includes(list.value)&&$('#chatOnly').checked
-  choice.textContent=list.value?'Pilihan · '+list.value+(native?' · Gemini native':' · Chat Completions'):''
+  choice.textContent=list.value?'Pilihan · '+list.value+(x.provider==='Adaption Labs'?' · Responses API':native?' · Gemini native':' · Chat Completions'):''
  }
  function filter(){
   const q=search.value.trim().toLowerCase()

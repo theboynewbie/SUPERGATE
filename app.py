@@ -2,6 +2,7 @@ import os, sqlite3, secrets, hashlib, base64, time, json
 from pathlib import Path
 from contextlib import nullcontext
 import provider_keys as pk
+import adaption
 import quota
 import gemini_web as web
 import gemini_monitor
@@ -113,6 +114,8 @@ async def discover(body, client=None):
             # Prefer Gemini's native catalog for supportedGenerationMethods and displayName.
             native=p=='Gemini' and hosts[p].endswith('/openai')
             url=hosts[p].removesuffix('/openai')+'/models' if native else hosts[p]+'/models'
+            if p==adaption.NAME:
+                url=base+'/stacks'
             params={'pageSize':1000} if native else {}
             if p==pk.CLOUD:
                 url=base.removesuffix('/v1')+'/models/search'
@@ -135,6 +138,10 @@ async def discover(body, client=None):
                 obj=res.json()
                 for item in obj.get('data',obj.get('models',obj.get('result',[]))):
                     value=item.get('name') if p==pk.CLOUD else item.get('id') or item.get('name')
+                    if p==adaption.NAME:
+                        value=adaption.item_id(item)
+                        if not adaption.valid(value):
+                            continue
                     if not isinstance(value,str) or not value:
                         continue
                     name=value.removeprefix('models/') if p=='Gemini' else value
@@ -155,12 +162,14 @@ async def discover(body, client=None):
                     params['page']+=1
                     continue
                 cursor=obj.get('nextPageToken') or obj.get('next_page_token')
+                if p==adaption.NAME and obj.get('has_more') and obj.get('data'):
+                    cursor=obj['data'][-1]['id']
                 if not cursor:
                     break
                 if cursor in seen:
                     raise ValueError
                 seen.add(cursor)
-                params['pageToken' if 'nextPageToken' in obj else 'page_token']=cursor
+                params['after' if p==adaption.NAME else 'pageToken' if 'nextPageToken' in obj else 'page_token']=cursor
             else:
                 raise ValueError
         if not catalog:
@@ -312,6 +321,10 @@ async def _quick_setup(b,http,progress):
             k=await pk.with_account(http,hosts[p],k)
     if p not in hosts or (selected is None and p not in pk.QUICK) or not k.isascii() or not k.isprintable() or len(k)<(10 if p=='AI Horde' else 12) or ' ' in k:
         raise HTTPException(400,'Key tidak dikenali. Pilih provider atau gunakan pengaturan manual.')
+    if p==adaption.NAME and selected is None and b.get('stack_paid') is True:
+        if policy()['free_only']:
+            raise HTTPException(403,'Mode gratis aktif. Tes stack berbayar dibatalkan.')
+        tier='paid'
     if detect(k) and detect(k)!=p:
         raise HTTPException(400,'Awalan key tidak sesuai dengan provider.')
     project=project_number(b.get('project',current_project(rid))) if p=='Gemini' else ''
@@ -327,7 +340,14 @@ async def _quick_setup(b,http,progress):
                 raise HTTPException(409,f"Sudah ada sebagai #{row['id']}. Gunakan Atur otomatis pada key itu.")
     if not available(route_budget(budgets()[p],project)) or project_wait(p,project):
         raise HTTPException(429,'Provider sedang dijeda atau batas lokal tercapai.')
-    result=await discover(dict(provider=p,secret=k),client=http)
+    if p==adaption.NAME and selected is None:
+        stack=b.get('stack') or (old['model'] if rid else adaption.DEFAULT)
+        if not adaption.valid(stack):
+            raise HTTPException(400,'Isi ID stack Adaption dengan format stack/nama-stack.')
+        result=dict(reading=None)
+        options=[stack]
+    else:
+        result=await discover(dict(provider=p,secret=k),client=http)
     if selected is not None:
         item=next((x for x in result['catalog'] if x['id']==selected),None)
         if not item or item['chat'] is False:
@@ -337,7 +357,7 @@ async def _quick_setup(b,http,progress):
         if p=='OpenRouter' and tier=='free' and not selected.endswith(':free') and selected!='openrouter/free':
             raise HTTPException(422,'Gunakan varian gratis OpenRouter atau pilih tarif berbayar.')
         options=[selected]
-    else:
+    elif p!=adaption.NAME:
         # Provider order, prioritizing declared generation capability over unknowns.
         options=[]
         for item in sorted(result['catalog'],key=lambda x:x['chat'] is not True):
@@ -387,11 +407,13 @@ async def _quick_setup(b,http,progress):
         if not chat_only:
             payload.update(tools=[tool],tool_choice='auto')
         native=chat_only and supports_native(p,m,{'messages':payload['messages']})
-        protocol='Gemini native' if native else p+' / chat completions'
+        protocol='Adaption Responses' if p==adaption.NAME else 'Gemini native' if native else p+' / chat completions'
         progress['phase']='Menunggu respons '+protocol
         started=time.monotonic()
         try:
-            if native:
+            if p==adaption.NAME:
+                res=await adaption.send(http,base,headers,m,payload)
+            elif native:
                 res=await native_text(http,hosts[p],k,m,payload['messages'],probe=True,progress=progress)
             else:
                 async with http.stream('POST',base+'/chat/completions',headers=headers,json=payload) as res:
@@ -444,6 +466,8 @@ async def _quick_setup(b,http,progress):
             raise HTTPException(429,'Provider membatasi permintaan. Tunggu cooldown dan cek kuota proyek.')
         if res.status_code in (401,403):
             raise HTTPException(403,'Kunci ditolak atau tidak punya izin chat.')
+        if p==adaption.NAME and res.status_code in (400,404,422):
+            raise HTTPException(422,f'Adaption Labs menolak tes (HTTP {res.status_code}). Periksa ID stack dan organisasi pemilik key.')
         if res.status_code in (400,404,422):
             if selected is not None:
                 raise HTTPException(422,f'Tes model ditolak (HTTP {res.status_code}). Rute lama tetap tersimpan.')
@@ -918,6 +942,8 @@ async def change(kind:str, body:dict, auth=Depends(guard)):
         if p==web.NAME or p not in hosts or not 0<len(m)<=150 or m in ('auto','pool','coding') or not k.isascii() or not k.isprintable() or not k:
             raise HTTPException(400,'Periksa provider, model dan kunci')
         p,k=pk.classify(p,k)
+        if p==adaption.NAME and not adaption.valid(m):
+            raise HTTPException(400,'Gunakan ID stack Adaption dalam format stack/nama-stack.')
         if p==pk.CLOUD:
             async with httpx.AsyncClient(trust_env=False) as http:
                 k=await pk.with_account(http,hosts[p],k)
@@ -1101,6 +1127,13 @@ async def chat(r:Request):
         raise HTTPException(400,'Pemilihan rute dan plugin provider dikelola oleh Supergate')
     sid=r.headers.get('x-supergate-session')
     routes=candidates(model,str(c['id'])+':'+sid if sid else '')
+    if any(r['provider']==adaption.NAME for r in routes):
+        try:
+            adaption.request_data(adaption.DEFAULT,body)
+        except HTTPException:
+            routes=[r for r in routes if r['provider']!=adaption.NAME]
+            if not routes:
+                raise
     if not sql("""UPDATE clients SET used=CASE WHEN day=date('now') THEN used+1 ELSE 1 END,
                day=date('now') WHERE id=? AND active=1 AND (day IS NOT date('now') OR used<quota)""",(c['id'],)).rowcount:
         raise HTTPException(429,'Kuota harian habis atau kunci dinonaktifkan')
@@ -1127,7 +1160,10 @@ async def chat(r:Request):
             scope=(c['id'],route['model'])
             payload=gemini_body(scope,body) if p=='Gemini' else body
             key=vault.decrypt(secret).decode()
-            if supports_native(p,route['model'],payload):
+            if p==adaption.NAME:
+                base,auth_headers=pk.connection(p,hosts[p],key)
+                res=await adaption.send(http,base,auth_headers,route['model'],payload)
+            elif supports_native(p,route['model'],payload):
                 res=await native_text(http,hosts[p],key,route['model'],payload['messages'])
             else:
                 base,auth_headers=connection(p,key)

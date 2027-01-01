@@ -40,6 +40,7 @@ Buka **Provider → Tambah cepat**, lalu tempel satu kunci per baris. Pratinjau 
 
 | Provider | Format otomatis atau label |
 | --- | --- |
+| Adaption Labs | `pt_live_` atau `ADAPTION_API_KEY` |
 | AI Horde | `0000000000` untuk anonim, `AI_HORDE_API_KEY` untuk kunci pribadi |
 | BazaarLink | `sk-bl-` atau `BAZAARLINK_API_KEY` |
 | Cloudflare AI | `AccountID:token`, `cfut_`, `cfat_` atau `CLOUDFLARE_API_TOKEN` |
@@ -50,6 +51,14 @@ Buka **Provider → Tambah cepat**, lalu tempel satu kunci per baris. Pratinjau 
 | OpenRouter | `sk-or-` atau `OPENROUTER_API_KEY` |
 | TokenRouter | `TOKENROUTER_API_KEY` |
 | Groq | `gsk_` atau `GROQ_API_KEY` |
+
+### Adaption Labs
+
+Buka **Provider → Tambah cepat → Adaption Labs**. Masukkan API key dan [ID stack](https://docs.adaptionlabs.ai/inference-stacks/generate-a-model-response/) milik organisasi, misalnya `stack/deepseek-v4-1-flash-1017-1`. Ubah ID bila berbeda. Seluruh key dalam satu impor harus memiliki akses ke stack tersebut. Pilih tarif sesuai [paket dan biaya akun](https://docs.adaptionlabs.ai/inference-stacks/models/). Label gratis adalah konfirmasi admin. Jangan memilihnya hanya karena akun memiliki kredit percobaan. Tes chat tetap dapat dikenai biaya. Untuk key satu organisasi dengan kuota bersama, beri label akun yang sama di Kuota pool.
+
+Tambah cepat menguji stack langsung di `POST /api/v1/responses`. **Pilih model** memakai `GET /api/v1/stacks` dan dapat menguji fungsi ping untuk mengaktifkan coding. Gunakan stack khusus tanpa data sensitif atau memori bersama. Adapter mengirim store=false dan hanya meneruskan definisi fungsi klien. Tanpa fungsi, tools dikirim sebagai daftar kosong agar konektor bawaan stack tidak otomatis aktif.
+
+Klien tetap memakai /v1/chat/completions. Dukungan meliputi teks, riwayat, panggilan fungsi dan hasilnya. Streaming untuk stack ini dibuffer sampai jawaban lengkap tersedia lalu dikirim sebagai SSE. Input gambar, stop dan beberapa pilihan jawaban sekaligus belum didukung. Jalankan `python test_adaption.py` untuk simulasi tanpa kredensial.
 
 ### Rotasi dan failover semua provider
 

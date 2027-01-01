@@ -5,6 +5,7 @@ from fastapi import HTTPException
 
 CLOUD = 'Cloudflare AI'
 EXTRA = {
+    'Adaption Labs': 'https://api.prod.adaptionlabs.ai/api/v1',
     'AI Horde': 'https://oai.aihorde.net/v1',
     'BazaarLink': 'https://api.bazaarlink.ai/v1',
     CLOUD: 'https://api.cloudflare.com/client/v4/accounts',
@@ -15,12 +16,13 @@ EXTRA = {
 }
 QUICK = ['Gemini', 'Groq', 'OpenRouter', *EXTRA]
 PREFIX = {
+    'pt_live_':'Adaption Labs',
     'AIza':'Gemini', 'AQ.':'Gemini', 'gsk_':'Groq', 'sk-or-':'OpenRouter',
     'coa_':'CoArena', 'sk-bl-':'BazaarLink', 'kado_live_':'Kado', 'kado_eu_':'Kado',
     'kilo_pat_':'Kilo', 'kilo_bot_':'Kilo', 'cfut_':CLOUD, 'cfat_':CLOUD,
 }
 LABEL = {name.upper().replace(' ', '_') + '_API_KEY': name for name in QUICK}
-LABEL.update(GOOGLE_API_KEY='Gemini', GOOGLE_AI_API_KEY='Gemini', AIHORDE_API_KEY='AI Horde',
+LABEL.update(ADAPTION_API_KEY='Adaption Labs',GOOGLE_API_KEY='Gemini', GOOGLE_AI_API_KEY='Gemini', AIHORDE_API_KEY='AI Horde',
              CLOUDFLARE_API_TOKEN=CLOUD, KILO_API_TOKEN='Kilo', KILOCODE_API_KEY='Kilo')
 CF_ID = r'[a-fA-F0-9]{32}'
 
@@ -41,6 +43,8 @@ def classify(provider, raw):
             key = key[1:-1]
     elif sep and re.fullmatch(r'[A-Z_]+_(KEY|TOKEN)',label.strip()):
         raise HTTPException(400,'Label kunci belum didukung.')
+    if provider=='Adaption Labs' or named=='Adaption Labs':
+        key=re.sub(r'(?i)^(?:authorization:\s*)?bearer\s+','',key)
     # Accept a copied header or quoted CoArena key without sending duplicate Bearer prefixes.
     match = re.fullmatch(r"""(?i)(?:(?:authorization:\s*)?bearer\s+)?(["']?)(coa_[^\s"']+)\1""",key)
     if match:
